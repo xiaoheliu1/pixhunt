@@ -137,6 +137,10 @@ impl Template {
         } else {
             let rgb_img = img.to_rgb8();
             let (width, height) = (rgb_img.width() as usize, rgb_img.height() as usize);
+            // 与 alpha 分支同口径:解码后再验一次尺寸。头检查与真正解码用的是
+            // 两次独立的 `open`,两次之间文件被换掉(TOCTOU)时,这里是不让
+            // 超限模板溜出去的最后一道闸(release 下 `assemble` 只有 debug 断言)。
+            Self::check_template_size(width, height)?;
             Ok(Self::assemble(rgb_img.into_raw(), width, height, None))
         }
     }

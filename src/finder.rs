@@ -51,7 +51,8 @@ pub enum CaptureKind {
 
 /// 可选的匹配算法。
 pub enum MatchKind {
-    /// 极速 RGB 比对。`tolerance` 为每通道最大绝对差(0=精确,~25≈容差 0.1)。
+    /// 极速 RGB 比对。`tolerance` 为每通道最大绝对差(0=精确,~25≈容差 0.1;
+    /// 负数按 0 处理)。
     ///
     /// 命中结果的 `score` 恒为 `1.0`(通过/不通过判定),要相似度分数请用
     /// `MatchKind::Corr`(需 feature `match-corr`)。

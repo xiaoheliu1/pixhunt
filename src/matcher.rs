@@ -123,8 +123,13 @@ pub struct RgbMatcher {
 }
 
 impl RgbMatcher {
+    /// 指定每通道最大绝对差(0=精确,~25≈容差 0.1)。负数**夹到 0**:负值会让
+    /// "差值绝对值 > 容差"恒真,等于永远找不到目标且无任何提示;夹 0 退成精确
+    /// 匹配,与 `CorrConfig::sanitize` "非法入参夹安全下限"的口径一致。
     pub fn new(tolerance: i32) -> Self {
-        RgbMatcher { tolerance }
+        RgbMatcher {
+            tolerance: tolerance.max(0),
+        }
     }
 }
 
@@ -494,6 +499,9 @@ struct Scan<'a> {
 
 impl<'a> Scan<'a> {
     fn new(frame: &'a Frame, tpl: &'a Template, thr: i32, region: Rect) -> Option<Scan<'a>> {
+        // 公开字段 `tolerance` 可以绕过 `new` 用结构体字面量构造出负值,在唯一的
+        // 消费点再夹一道:负容差让 `abs() > thr` 恒真,等于静默的全屏无命中。
+        let thr = thr.max(0);
         let (tw, th) = (tpl.width, tpl.height);
         if tw == 0 || th == 0 {
             return None;
@@ -1163,6 +1171,40 @@ mod tests {
         assert!(
             RgbMatcher::new(5).find(&frame, &t).is_none(),
             "偏差 20 超出容差 5,不应命中"
+        );
+    }
+
+    /// 回归:负数容差曾让 `abs() > thr` 恒真 —— 锚点预筛永远不通过,匹配器
+    /// 悄悄变成"全屏无命中",没有任何提示。夹 0 之后:精确命中照常找到,
+    /// 且仍是精确口径(差 1 就不命中)。
+    #[test]
+    fn negative_tolerance_clamps_to_exact_match() {
+        let (w, h) = (32usize, 32usize);
+        let mut px = vec![0u8; w * h * 4];
+        for y in 10..18 {
+            for x in 10..18 {
+                let i = (y * w + x) * 4;
+                px[i] = 255;
+                px[i + 3] = 255;
+            }
+        }
+        let frame = Frame::rgba8(w, h, px);
+        let t = Template::from_rgb([255u8, 0, 0].repeat(8 * 8), 8, 8);
+        let m = RgbMatcher::new(-5)
+            .find(&frame, &t)
+            .expect("负容差应夹成 0(精确匹配)并命中");
+        assert_eq!((m.x, m.y), (10, 10));
+        // 夹成 0 后仍是精确口径:模板差 1 就不命中。
+        let near = Template::from_rgb([254u8, 0, 0].repeat(8 * 8), 8, 8);
+        assert!(
+            RgbMatcher::new(-5).find(&frame, &near).is_none(),
+            "负容差夹 0 后不应吸收任何偏差"
+        );
+        // 绕过 `new` 的结构体字面量构造也走同一消费点(`Scan::new`),同样安全。
+        let literal = RgbMatcher { tolerance: -5 };
+        assert!(
+            literal.find(&frame, &t).is_some(),
+            "公开字段直构造的负容差同样应夹 0"
         );
     }
 
