@@ -271,6 +271,11 @@ impl DxgiCapture {
 
 impl Capture for DxgiCapture {
     fn grab(&mut self) -> Result<Frame> {
+        // `grab` 的契约是每次交出一整帧像素;而 inner 为 `grab_into` 做了
+        // "无新帧就不回拷"的优化(靠 changed=false 让上层复用 dst)。这里新建的
+        // `frame` 是空的,静态画面第二次调用会拿到空帧并误报 "empty frame"。
+        // 强制走一次回拷:代价是一次 staging→CPU 拷贝,与 grab 本身要分配一帧同量级。
+        self.inner.have_frame = false;
         let mut frame = Frame::bgra8(0, 0, Vec::new());
         self.inner.grab_into(&mut frame)?;
         if frame.pixels.is_empty() {

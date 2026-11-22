@@ -504,12 +504,23 @@ impl Finder {
                 let changed = frame_differs(&self.frame, &f);
                 if changed {
                     self.frame = f;
+                    // 帧换了,find_on_screen 上次缓存的命中属于旧帧,必须作废。
+                    // 其他入口(find_all / find_color / find_many / diff)不写缓存,
+                    // 却都会经由这里换掉 self.frame;不在这一步清,下次 find_on_screen
+                    // 会因 changed=false 命中旧缓存,拿上上帧的坐标回答当前画面。
+                    self.cache_key = None;
+                    self.cache_result = None;
                 }
                 self.warn_if_region_offscreen((r.x as i32, r.y as i32));
                 return Ok((changed, (r.x as i32, r.y as i32)));
             }
         }
         let changed = self.capture.grab_into(&mut self.frame)?;
+        if changed {
+            // 同上:缓存只在"帧确实没变"时可复用,而帧是否变化由后端回报。
+            self.cache_key = None;
+            self.cache_result = None;
+        }
         self.warn_if_region_offscreen((0, 0));
         Ok((changed, (0, 0)))
     }
@@ -1422,6 +1433,105 @@ mod tests {
         assert!(
             !f.region_offscreen_warned,
             "帧本身就是该区域抓来的,不该被判成与画面不相交"
+        );
+    }
+
+    /// 可由测试控制"当前画面有无目标"与"是否有新帧"的后端。`grab_into` 在
+    /// dirty=false 时回报"画面未变"且不碰 dst,模拟 DXGI 的 WAIT_TIMEOUT。
+    struct DirtyCap {
+        present: Rc<Cell<bool>>,
+        dirty: Rc<Cell<bool>>,
+    }
+
+    impl Capture for DirtyCap {
+        fn grab(&mut self) -> Result<Frame> {
+            Ok(frame(self.present.get()))
+        }
+        fn grab_into(&mut self, dst: &mut Frame) -> Result<bool> {
+            if self.dirty.get() {
+                *dst = frame(self.present.get());
+                self.dirty.set(false);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        fn backend(&self) -> &'static str {
+            "mock-dirty"
+        }
+    }
+
+    /// 回归:`find_all_on_screen` 等其他入口也会换掉 `self.frame`,但它们不写
+    /// `find_on_screen` 的结果缓存。若换帧时不作废缓存,下一次 `find_on_screen`
+    /// 会在 changed=false 时拿旧帧的命中回答当前画面 —— 对自动化就是"点错地方"。
+    #[test]
+    fn frame_update_by_other_entry_invalidates_find_cache() {
+        let present = Rc::new(Cell::new(true));
+        let dirty = Rc::new(Cell::new(true));
+        let cap = DirtyCap {
+            present: present.clone(),
+            dirty: dirty.clone(),
+        };
+        let mut f = Finder::new(Box::new(cap), Box::new(RgbMatcher::new(0)));
+
+        // 1) 首次查找命中,结果进缓存。
+        assert!(f.find_on_screen(&target_tpl()).unwrap().is_some());
+
+        // 2) 目标从画面消失,由另一个入口抓到这帧并给出正确结果(空)。
+        present.set(false);
+        dirty.set(true);
+        assert!(f.find_all_on_screen(&target_tpl(), 0).unwrap().is_empty());
+
+        // 3) 帧没再变,但缓存属于第 1) 步的旧帧,必须回答 None。
+        assert!(
+            f.find_on_screen(&target_tpl()).unwrap().is_none(),
+            "其他入口更新帧后,find_on_screen 不得复用过期命中"
+        );
+    }
+
+    /// 同一问题的区域直抓分支:`grab_region` 路径换帧时也必须作废缓存。
+    #[test]
+    fn region_frame_update_invalidates_find_cache() {
+        struct DirtyRegion {
+            n: Cell<usize>,
+        }
+        impl Capture for DirtyRegion {
+            fn grab(&mut self) -> Result<Frame> {
+                Ok(frame(false))
+            }
+            fn grab_region(&mut self, r: Rect) -> Result<Option<Frame>> {
+                let mut px = vec![0u8; r.width * r.height * 4];
+                // 第一次有目标,之后没有。
+                if self.n.get() == 0 {
+                    for y in 4..12 {
+                        for x in 4..12 {
+                            let i = (y * r.width + x) * 4;
+                            px[i] = 255;
+                            px[i + 3] = 255;
+                        }
+                    }
+                }
+                self.n.set(self.n.get() + 1);
+                Ok(Some(Frame::rgba8(r.width, r.height, px)))
+            }
+            fn backend(&self) -> &'static str {
+                "mock-dirty-region"
+            }
+        }
+        let mut f = Finder::new(
+            Box::new(DirtyRegion { n: Cell::new(0) }),
+            Box::new(RgbMatcher::new(0)),
+        );
+        f.set_region(Some(Rect::new(20, 16, 24, 24)));
+        let tpl = target_tpl();
+
+        assert!(f.find_on_screen(&tpl).unwrap().is_some(), "第一次应有目标");
+        // 第二次抓到的是"目标已消失"的帧,由 find_all 消费。
+        assert!(f.find_all_on_screen(&tpl, 0).unwrap().is_empty());
+        // 第三次帧内容仍是"无目标",缓存不得复活旧命中。
+        assert!(
+            f.find_on_screen(&tpl).unwrap().is_none(),
+            "区域直抓路径换帧后也不得复用过期命中"
         );
     }
 }
