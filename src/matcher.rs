@@ -499,9 +499,17 @@ struct Scan<'a> {
 
 impl<'a> Scan<'a> {
     fn new(frame: &'a Frame, tpl: &'a Template, thr: i32, region: Rect) -> Option<Scan<'a>> {
-        // 公开字段 `tolerance` 可以绕过 `new` 用结构体字面量构造出负值,在唯一的
-        // 消费点再夹一道:负容差让 `abs() > thr` 恒真,等于静默的全屏无命中。
-        let thr = thr.max(0);
+        // 公开字段 `tolerance` 可以绕过 `new` 用结构体字面量构造出负值:负容差让
+        // `abs() > thr` 恒真,等于静默的全屏无命中。debug 构建当场提示(与
+        // Template 公开字段的契约断言同口径);release 下唯一来路是字面量直写,
+        // 文档口径是"始终经 `new` 构造,负数在那里夹 0"。
+        // 注:这里不放运行时 clamp —— 实测一行 `thr.max(0)` 也会让 LLVM 重排
+        // 热路径代码,平坦画面全量扫描的基准慢 4~6%(见 benches/match.rs 的
+        // flat_unlimited),而它对合法入参是恒等操作,不值得付这个代价。
+        debug_assert!(
+            thr >= 0,
+            "tolerance 为负会让匹配永不命中:请用 RgbMatcher::new(负数在那里夹 0)"
+        );
         let (tw, th) = (tpl.width, tpl.height);
         if tw == 0 || th == 0 {
             return None;
@@ -1200,12 +1208,19 @@ mod tests {
             RgbMatcher::new(-5).find(&frame, &near).is_none(),
             "负容差夹 0 后不应吸收任何偏差"
         );
-        // 绕过 `new` 的结构体字面量构造也走同一消费点(`Scan::new`),同样安全。
-        let literal = RgbMatcher { tolerance: -5 };
-        assert!(
-            literal.find(&frame, &t).is_some(),
-            "公开字段直构造的负容差同样应夹 0"
-        );
+    }
+
+    /// 绕过 `new` 的结构体字面量负容差:debug 构建在唯一消费点当场 panic
+    /// (与 Template 公开字段的契约断言同口径);release 下无检查,负值仍会
+    /// 永不命中 —— 所以公开口径是"始终经 `new` 构造"。
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "tolerance")]
+    fn negative_tolerance_via_struct_literal_panics_in_debug() {
+        let (w, h) = (32usize, 32usize);
+        let frame = Frame::rgba8(w, h, vec![0u8; w * h * 4]);
+        let t = Template::from_rgb([255u8, 0, 0].repeat(8 * 8), 8, 8);
+        let _ = RgbMatcher { tolerance: -5 }.find(&frame, &t);
     }
 
     /// 掩码跳过后,被掩像素即使完全不同也应命中。
