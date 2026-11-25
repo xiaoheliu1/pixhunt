@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 // windows 0.51 的元数据将 PrintWindow 归在 Win32::Storage::Xps 下(历史遗留分类)。
-use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS, PW_CLIENTONLY};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClientRect, IsWindow, PW_RENDERFULLCONTENT,
 };
@@ -40,15 +40,49 @@ struct PrintCap {
 }
 
 impl PrintCap {
-    fn new(hwnd: WindowHandle) -> Self {
+    /// 建 GDI 资源。任何一步失败都要把已经拿到的资源原样释放,不能留着半套
+    /// 状态让后续 `grab` 去踩——`GetDIBits` 对无效 DC/位图只会静默返回 0。
+    fn new(hwnd: WindowHandle) -> Result<Self> {
         unsafe {
             let hw = to_hwnd(hwnd);
             let hdc_win = GetDC(hw);
-            let hdc_mem = CreateCompatibleDC(hdc_win);
+            if hdc_win.is_invalid() {
+                return Err(Error::capture("GetDC failed for window"));
+            }
             let (w, h) = client_size(hw);
-            let hbmp = CreateCompatibleBitmap(hdc_win, w.max(1) as i32, h.max(1) as i32);
+            let bw = match i32::try_from(w.max(1)) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = ReleaseDC(hw, hdc_win);
+                    return Err(Error::capture("window client width exceeds i32"));
+                }
+            };
+            let bh = match i32::try_from(h.max(1)) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = ReleaseDC(hw, hdc_win);
+                    return Err(Error::capture("window client height exceeds i32"));
+                }
+            };
+            let hdc_mem = CreateCompatibleDC(hdc_win);
+            if hdc_mem.is_invalid() {
+                let _ = ReleaseDC(hw, hdc_win);
+                return Err(Error::capture("CreateCompatibleDC failed"));
+            }
+            let hbmp = CreateCompatibleBitmap(hdc_win, bw, bh);
+            if hbmp.is_invalid() {
+                let _ = DeleteDC(hdc_mem);
+                let _ = ReleaseDC(hw, hdc_win);
+                return Err(Error::capture("CreateCompatibleBitmap failed"));
+            }
             let old = SelectObject(hdc_mem, hbmp);
-            Self {
+            if old.is_invalid() {
+                let _ = DeleteObject(hbmp);
+                let _ = DeleteDC(hdc_mem);
+                let _ = ReleaseDC(hw, hdc_win);
+                return Err(Error::capture("SelectObject failed"));
+            }
+            Ok(Self {
                 hwnd: hw,
                 hdc_win,
                 hdc_mem,
@@ -56,8 +90,8 @@ impl PrintCap {
                 old,
                 w,
                 h,
-                bmi: make_bmi(w.max(1), h.max(1)),
-            }
+                bmi: make_bmi(bw, bh),
+            })
         }
     }
 
@@ -80,18 +114,28 @@ impl PrintCap {
             self.h = h;
             return;
         }
+        let (Ok(bw), Ok(bh)) = (i32::try_from(w), i32::try_from(h)) else {
+            // 尺寸超出 GDI 的 i32 边界:沿用旧位图与旧尺寸,下一帧再试。
+            return;
+        };
         unsafe {
-            let new_hbmp = CreateCompatibleBitmap(self.hdc_win, w as i32, h as i32);
+            let new_hbmp = CreateCompatibleBitmap(self.hdc_win, bw, bh);
             if new_hbmp.is_invalid() {
                 // 建不出来就沿用旧对象与旧尺寸,下一帧再试;不能改 `w/h/bmi`,
                 // 否则位图尺寸与 bmi 不一致,错位画面不会自行恢复。
                 return;
             }
-            // 先换入新位图:被换出的那张此刻已不属于任何 DC,这时才能删。
-            SelectObject(self.hdc_mem, new_hbmp);
+            // 先确认能换入,再换:SelectObject 失败时新位图尚未被任何 DC 选中,
+            // 这时可以直接删掉;旧位图还挂在 DC 上,不能提前动它。
+            let prev = SelectObject(self.hdc_mem, new_hbmp);
+            if prev.is_invalid() {
+                let _ = DeleteObject(new_hbmp);
+                return;
+            }
+            // 被换出的那张此刻已不属于任何 DC,这时才能删。
             let _ = DeleteObject(self.hbmp);
             self.hbmp = new_hbmp;
-            self.bmi = make_bmi(w, h);
+            self.bmi = make_bmi(bw, bh);
         }
         self.w = w;
         self.h = h;
@@ -108,16 +152,23 @@ impl PrintCap {
                 "window has an empty client area (minimized?)",
             ));
         }
-        // 保证缓冲够长:下面的 GetDIBits 会按裸指针直写 w*h*4 字节。
-        // 长度已够时 resize 是 no-op(调用方 prepare_* 已备好,不重新分配)。
-        dst.resize(self.w * self.h * 4, 0);
+        // 保证缓冲够长:下面的 GetDIBits 会按裸指针直写 w*h*4 字节。长度已够时
+        // resize 是 no-op(调用方 prepare_* 已备好,不重新分配)。尺寸来自客户区,
+        // 但走 unsafe 前仍用 checked 算术,避免溢出把一个短缓冲交给 GDI 写爆。
+        let bytes = self
+            .w
+            .checked_mul(self.h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::capture("window frame byte size overflow"))?;
+        let rows = u32::try_from(self.h)
+            .map_err(|_| Error::capture("window height exceeds u32 (GetDIBits limit)"))?;
+        dst.resize(bytes, 0);
         unsafe {
-            // PW_RENDERFULLCONTENT(2):让 DirectComposition/Chromium 系窗口也走渲染路径。
-            let ok: BOOL = PrintWindow(
-                self.hwnd,
-                self.hdc_mem,
-                PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT),
-            );
+            // PW_RENDERFULLCONTENT(2):让 DirectComposition/Chromium 系窗口也走
+            // 渲染路径。PW_CLIENTONLY(1):位图只有客户区大小,不指定时 PrintWindow
+            // 默认复制整个窗口(含标题栏),客户画面会被挤掉/裁剪。
+            let flags = PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT | PW_CLIENTONLY.0);
+            let ok: BOOL = PrintWindow(self.hwnd, self.hdc_mem, flags);
             if !ok.as_bool() {
                 return Err(Error::capture("PrintWindow failed"));
             }
@@ -125,7 +176,7 @@ impl PrintCap {
                 self.hdc_mem,
                 self.hbmp,
                 0,
-                self.h as u32,
+                rows,
                 Some(dst.as_mut_ptr() as *mut c_void),
                 &mut self.bmi,
                 DIB_RGB_COLORS,
@@ -174,12 +225,13 @@ fn check_hwnd(hwnd: HWND) -> Result<()> {
     }
 }
 
-fn make_bmi(w: usize, h: usize) -> BITMAPINFO {
+/// 调用方保证 `w > 0 && h > 0` 且都来自受检的 `i32` 转换。
+fn make_bmi(w: i32, h: i32) -> BITMAPINFO {
     unsafe {
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = w as i32;
-        bmi.bmiHeader.biHeight = -(h as i32); // 负 = 自顶向下,免翻转
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // 负 = 自顶向下,免翻转;h>0 故不会溢出
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = 0; // BI_RGB
@@ -197,10 +249,13 @@ pub struct WindowCapture {
 
 impl WindowCapture {
     /// 用原生窗口句柄创建(如从其他库拿到的 `HWND.0 as isize`)。
-    pub fn new(hwnd: WindowHandle) -> Self {
-        WindowCapture {
-            inner: PrintCap::new(hwnd),
-        }
+    ///
+    /// GDI 对象创建可能失败(句柄失效、GDI 配额耗尽),此时返回 Err 而不是
+    /// 造出一个每帧都静默失败的抓窗器。
+    pub fn new(hwnd: WindowHandle) -> Result<Self> {
+        Ok(WindowCapture {
+            inner: PrintCap::new(hwnd)?,
+        })
     }
 
     /// 按**窗口标题**查找顶层窗口并创建(标题精确匹配,找不到返回 Err)。
@@ -215,7 +270,7 @@ impl WindowCapture {
                     "no top-level window with title {title:?}"
                 )));
             }
-            Ok(Self::new(hw.0 as isize))
+            Self::new(hw.0 as isize)
         }
     }
 
@@ -235,7 +290,11 @@ impl Capture for WindowCapture {
                 "window has an empty client area (minimized?)",
             ));
         }
-        let mut pixels = vec![0u8; w * h * 4];
+        let bytes = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::capture("window frame byte size overflow"))?;
+        let mut pixels = vec![0u8; bytes];
         self.inner.grab_into(&mut pixels)?;
         Ok(Frame::bgra8(w, h, pixels))
     }
@@ -319,7 +378,7 @@ mod tests {
             assert!(hwnd.0 != 0, "测试窗口创建失败");
             // 前置确认:活着时客户区尺寸正常,而且**不会**报句柄错误
             // (不校验打印机会因 PW 路径报别的错,这里只钉"不是 handle invalid")。
-            let mut cap = WindowCapture::new(hwnd.0);
+            let mut cap = WindowCapture::new(hwnd.0).expect("隐藏窗口的 GDI 资源应能建起来");
             assert!(cap.size().0 > 0, "隐藏窗口的客户区也应有尺寸");
             // 存活时抓一次:成功或走 PrintWindow 的别的错都无所谓,唯独不能报
             // "handle invalid"——否则一个对所有句柄都返回失效的 check_hwnd 也能骗过本测试。
@@ -329,9 +388,7 @@ mod tests {
                 "窗口还活着却被判成句柄失效: {alive:?}"
             );
             DestroyWindow(hwnd).ok();
-            let err = cap
-                .grab()
-                .expect_err("句柄已销毁,抓取必须报错而不是静默");
+            let err = cap.grab().expect_err("句柄已销毁,抓取必须报错而不是静默");
             let text = err.to_string();
             assert!(
                 text.contains("handle invalid"),

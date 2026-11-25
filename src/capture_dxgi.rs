@@ -95,6 +95,12 @@ impl DxgiInner {
             duplication.GetDesc(&mut od);
             let w = od.ModeDesc.Width as usize;
             let h = od.ModeDesc.Height as usize;
+            if w == 0 || h == 0 || w.checked_mul(4).is_none() {
+                return Err(windows::core::Error::new(
+                    DXGI_ERROR_UNSUPPORTED,
+                    "desktop duplication reported an unusable mode size".into(),
+                ));
+            }
             let fmt: DXGI_FORMAT = od.ModeDesc.Format;
             // 下面的回拷把两件事写死了:每像素 4 字节,且内存里就是 B/G/R/A 顺序。
             // 本机实测 DuplicateOutput 给的就是 `B8G8R8A8_UNORM`(值 87),但这不是
@@ -193,13 +199,23 @@ impl DxgiInner {
                                 acquired = true;
                                 res.is_some()
                             }
-                            Err(_) => false,
+                            // 重建刚完成时系统还没推新帧属正常;别的错误必须上抛,
+                            // 否则调用方会一直收到"未变化"并拿着失效前的坐标去点击。
+                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => false,
+                            Err(e) => {
+                                return Err(Error::capture_from(
+                                    "dxgi acquire after rebuild failed",
+                                    e,
+                                ));
+                            }
                         }
                     }
                 };
             if acquired {
                 if let Some(r) = res.take() {
                     if let Ok(tex) = r.cast::<ID3D11Texture2D>() {
+                        // windows-rs 里 CopyResource 返回 (),没有 HRESULT 可查;
+                        // 设备丢失会在下面的 Map 上报错并上抛。
                         self.context.CopyResource(&self.staging, &tex);
                     }
                 }
@@ -210,37 +226,41 @@ impl DxgiInner {
             let need = fresh || !self.have_frame;
             let mut wrote = false;
             if need {
+                let row = self
+                    .w
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::capture("dxgi row byte count overflow"))?;
+                let total = row
+                    .checked_mul(self.h)
+                    .ok_or_else(|| Error::capture("dxgi frame byte count overflow"))?;
                 let mut mapped = std::mem::zeroed::<D3D11_MAPPED_SUBRESOURCE>();
-                if self
-                    .context
+                // Map 失败不能悄悄跳过:那会让 `fresh == true` 却交出一帧旧内容,
+                // 上层还被告知"画面变了"。
+                self.context
                     .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .is_ok()
-                {
-                    let row = self.w * 4;
-                    // 回拷前的最后一道契约:行距不能小于一行要的字节数。带 padding
-                    // 的行距(大于 `row`)是安全的,小于就是越界读 —— 今天由上面的格式
-                    // 检查间接保证,但 Map 的结果属于驱动,不该拿安全当免费。
-                    if (mapped.RowPitch as usize) < row {
-                        self.context.Unmap(&self.staging, 0);
-                        return Err(Error::capture(format!(
-                            "dxgi staging RowPitch {} < row bytes {row}",
-                            mapped.RowPitch
-                        )));
-                    }
-                    dst.prepare_bgra(self.w, self.h);
-                    let src = mapped.pData as *const u8;
-                    let dst_ptr = dst.pixels.as_mut_ptr();
-                    for y in 0..self.h {
-                        std::ptr::copy_nonoverlapping(
-                            src.add(y * mapped.RowPitch as usize),
-                            dst_ptr.add(y * row),
-                            row,
-                        );
-                    }
+                    .map_err(|e| Error::capture_from("dxgi staging Map failed", e))?;
+                let pitch = mapped.RowPitch as usize;
+                // 行距必须 >= 一行有效字节(RowPitch 是 u32,0 也在这里被拒);
+                // 再确认 pitch*h 不溢出,保证下面每一行的偏移都可表示。
+                // `pitch >= row` 同时保证最后一行读到的字节仍落在映射区域内。
+                let mapped_bytes = pitch.checked_mul(self.h);
+                if mapped.pData.is_null() || self.h == 0 || pitch < row || mapped_bytes.is_none() {
                     self.context.Unmap(&self.staging, 0);
-                    self.have_frame = true;
-                    wrote = true;
+                    return Err(Error::capture(format!(
+                        "dxgi staging mapping invalid: pData={:?} RowPitch={} row={row}",
+                        mapped.pData, mapped.RowPitch
+                    )));
                 }
+                debug_assert!(total <= mapped_bytes.unwrap_or(0));
+                dst.prepare_bgra(self.w, self.h);
+                let src = mapped.pData as *const u8;
+                let dst_ptr = dst.pixels.as_mut_ptr();
+                for y in 0..self.h {
+                    std::ptr::copy_nonoverlapping(src.add(y * pitch), dst_ptr.add(y * row), row);
+                }
+                self.context.Unmap(&self.staging, 0);
+                self.have_frame = true;
+                wrote = true;
             }
             // 只要动过 `dst` 就不能回报"画面未变":重建后、系统还没推新帧的那一帧里,
             // `fresh` 是 false 但我们仍然把新分辨率的 staging(可能全黑)写进了 `dst`。

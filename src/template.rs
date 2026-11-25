@@ -1,6 +1,6 @@
 //! 模板(要去找的那张小图)。
 
-use image::ImageReader;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 use crate::Result;
 
@@ -101,17 +101,27 @@ impl Template {
     /// 尺寸超过 4000 万像素(`MAX_TEMPLATE_PIXELS`)时返回 [`crate::Error::Image`]
     /// (变体 `Limits`)而不是继续解码,用于挡住"解压炸弹"式的超大图片。
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        // 先只读文件头拿尺寸、确认不超上限,才真的解码。直接用 `image::open` 的话,
-        // 完整解码(包括那块巨大的输出缓冲)已经跑完了才报错,内存峰值并省不下来。
+        // 单次 open:尺寸读取与解码共用同一个 decoder,不再两次 open 同一个路径。
+        // 两次 open 之间文件被替换的话,头检查看到的是小图、实际解码的却是大图,
+        // 直到解码完才发现超限 —— TOCTOU 且内存峰值已经付掉了。
         // `with_guessed_format` 仍优先按扩展名推断,与原 `image::open` 行为一致。
-        // `into_dimensions` 会消耗 reader(它要建解码器才能读 IHDR/SOF),所以尺寸过了
-        // 阈值后重新开一次文件 —— 多一次 open 是微秒量级,换的是"不过线就不分配"。
         let path = path.as_ref();
-        let (w, h) = ImageReader::open(path)?
-            .with_guessed_format()?
-            .into_dimensions()?;
-        Self::check_template_size(w as usize, h as usize)?;
-        let img = image::open(path)?;
+        let reader = ImageReader::open(path)?.with_guessed_format()?;
+        let mut decoder = reader.into_decoder()?;
+        let (w, h) = decoder.dimensions();
+        let pixels = Self::check_template_size(w as usize, h as usize)?;
+
+        // `ImageReader::decode()` 会自动 `limits.reserve(decoder.total_bytes())`,
+        // 但 `into_decoder()` 不会 —— 我们要复用 decoder 就必须自己钉住预算。
+        // 另外显式把 max_alloc 收到本 crate 的模板预算(默认 512MiB 远比 4000 万
+        // 像素 * 4 = 160MiB 宽),让解码器的中间分配也受同一上限约束。
+        let budget = Self::check_byte_budget(pixels, decoder.total_bytes())?;
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(budget);
+        let total = decoder.total_bytes();
+        limits.reserve(total)?;
+        decoder.set_limits(limits)?;
+        let img = DynamicImage::from_decoder(decoder)?;
         // 先尝试 RGBA 以检测 alpha
         if img.color().has_alpha() {
             let rgba = img.to_rgba8();
@@ -137,9 +147,9 @@ impl Template {
         } else {
             let rgb_img = img.to_rgb8();
             let (width, height) = (rgb_img.width() as usize, rgb_img.height() as usize);
-            // 与 alpha 分支同口径:解码后再验一次尺寸。头检查与真正解码用的是
-            // 两次独立的 `open`,两次之间文件被换掉(TOCTOU)时,这里是不让
-            // 超限模板溜出去的最后一道闸(release 下 `assemble` 只有 debug 断言)。
+            // 与 alpha 分支同口径:解码后再验一次尺寸。现在尺寸与解码同属一个
+            // decoder,正常路径下必然一致;这里留作纵深防御(release 下
+            // `assemble` 只有 debug 断言),别让任何解码器的怪异行为绕过上限。
             Self::check_template_size(width, height)?;
             Ok(Self::assemble(rgb_img.into_raw(), width, height, None))
         }
@@ -154,16 +164,35 @@ impl Template {
     /// 单独拆出来是因为 `load` 需要真图片才能触发这条分支,而测试不想为了验证一个
     /// 上限去生成一张 4000 万像素的 PNG。
     fn check_template_size(width: usize, height: usize) -> Result<usize> {
-        let over = || {
-            crate::Error::Image(image::ImageError::Limits(
-                image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError),
-            ))
-        };
+        let over = Self::dimension_error;
         let pixels = width.checked_mul(height).ok_or_else(over)?;
         if pixels > MAX_TEMPLATE_PIXELS {
             return Err(over());
         }
         Ok(pixels)
+    }
+
+    fn dimension_error() -> crate::Error {
+        crate::Error::Image(image::ImageError::Limits(
+            image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError),
+        ))
+    }
+
+    fn alloc_error() -> crate::Error {
+        crate::Error::Image(image::ImageError::Limits(
+            image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory),
+        ))
+    }
+
+    /// 解码器的输出字节数必须落在"像素数 × 4"的预算内。按 4 字节/像素算是为了
+    /// 覆盖 RGBA / 16bit 这类每像素超过 3 字节的格式;超过就拒绝,不让解码器先
+    /// 把大缓冲分配出来。返回预算本身,供 `Limits::reserve` 使用。
+    fn check_byte_budget(pixels: usize, total_bytes: u64) -> Result<u64> {
+        let budget = pixels.checked_mul(4).ok_or_else(Self::alloc_error)? as u64;
+        if total_bytes > budget {
+            return Err(Self::alloc_error());
+        }
+        Ok(budget)
     }
 
     /// 尺寸断言的公共实现:元素个数必须等于 `width * height * bpp`。
@@ -594,6 +623,22 @@ mod tests {
         assert!(t.mask.is_none());
     }
 
+    /// 换成单次 decoder 后,alpha→掩码这条分支也要走真实落盘路径验一遍。
+    #[test]
+    fn load_preserves_alpha_mask() {
+        let path = temp_path("alpha");
+        let mut rgba = image::RgbaImage::new(3, 1);
+        rgba.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        rgba.put_pixel(1, 0, image::Rgba([40, 50, 60, 0]));
+        rgba.put_pixel(2, 0, image::Rgba([70, 80, 90, 255]));
+        image::DynamicImage::ImageRgba8(rgba).save(&path).unwrap();
+        let t = Template::load(&path).expect("带 alpha 的 PNG 应能载入");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(t.mask.as_deref(), Some(&[true, false, true][..]));
+        assert_eq!(&t.rgb[0..3], &[10, 20, 30]);
+        assert_eq!(&t.rgb[6..9], &[70, 80, 90]);
+    }
+
     /// "解压炸弹":拿一张真 PNG 只改掉文件头里的尺寸声明(后边仍是那 60 多字节)。
     /// `load` 必须在**解码前**就拦住,而不是先按声明尺寸分配完再报错。
     #[test]
@@ -621,6 +666,21 @@ mod tests {
             matches!(err, crate::Error::Image(image::ImageError::Limits(_))),
             "应报成 ImageError::Limits,实际: {err}"
         );
+    }
+
+    /// 即便尺寸没超上限,解码器声明的输出字节数超预算也要在解码前拦住。
+    /// 直接测纯函数,避免为了造一张 240MiB 的真图把测试拖慢。
+    #[test]
+    fn byte_budget_rejects_oversized_decoder_output() {
+        let ok = Template::check_byte_budget(100, 100 * 4).expect("4 字节/像素应刚好通过");
+        assert_eq!(ok, 400);
+        let err = Template::check_byte_budget(100, 100 * 8).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Image(image::ImageError::Limits(_))),
+            "应报成 ImageError::Limits,实际: {err}"
+        );
+        // 乘法溢出的极端入参也不能悄悄放过去。
+        assert!(Template::check_byte_budget(usize::MAX, 0).is_err());
     }
 
     /// 多项式 0xEDB88320 的 CRC-32(就是 PNG/zlib 用的那个),逐位算即可:

@@ -701,7 +701,7 @@ impl FinderBuilder {
                     .ok_or_else(|| Error::capture("DXGI desktop duplication unavailable"))?,
             ),
             #[cfg(all(windows, feature = "capture-window"))]
-            CaptureKind::Window(h) => Box::new(crate::capture_window::WindowCapture::new(h)),
+            CaptureKind::Window(h) => Box::new(crate::capture_window::WindowCapture::new(h)?),
             #[cfg(all(windows, feature = "capture-window"))]
             CaptureKind::WindowByTitle(ref title) => {
                 Box::new(crate::capture_window::WindowCapture::from_title(title)?)
@@ -749,8 +749,7 @@ fn auto_capture() -> Result<Box<dyn Capture>> {
     // 而不是谎报"没有后端"。
     #[cfg(all(feature = "capture-gdi", not(feature = "capture-xcap")))]
     {
-        crate::capture_gdi::GdiCapture::new_primary()
-            .map(|c| Box::new(c) as Box<dyn Capture>)
+        crate::capture_gdi::GdiCapture::new_primary().map(|c| Box::new(c) as Box<dyn Capture>)
     }
     // 只剩 DXGI 一档(既没 gdi 也没 xcap)时才会走到这里。
     #[cfg(not(any(feature = "capture-gdi", feature = "capture-xcap")))]
@@ -961,7 +960,11 @@ mod tests {
         let err = f
             .find_until(&target_tpl(), Duration::from_millis(30), Duration::ZERO)
             .expect_err("ZERO interval 应报错");
-        assert!(n.get() == 0, "应在入口就返回,不该拍任何一帧,grabs={}", n.get());
+        assert!(
+            n.get() == 0,
+            "应在入口就返回,不该拍任何一帧,grabs={}",
+            n.get()
+        );
         let text = err.to_string();
         assert!(text.contains("interval"), "错误信息要指向 interval: {text}");
 

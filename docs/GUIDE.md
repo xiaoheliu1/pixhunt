@@ -2081,7 +2081,7 @@ Result<T> = std::result::Result<T, Error>
 〔capture-gdi〕   GdiCapture::new_primary() -> Result<GdiCapture>;impl Capture(backend "gdi")
 〔capture-dxgi〕  DxgiCapture::new_primary() -> Option<DxgiCapture>;impl Capture(backend "dxgi")
 〔capture-window〕WindowHandle = isize
-                  WindowCapture::new(WindowHandle) -> WindowCapture
+                  WindowCapture::new(WindowHandle) -> Result<WindowCapture>
                   WindowCapture::from_title(&str) -> Result<WindowCapture>
                   WindowCapture::size() -> (usize, usize)
                   impl Capture(backend "print-window")

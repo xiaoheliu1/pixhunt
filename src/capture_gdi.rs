@@ -33,10 +33,12 @@ impl FastCap {
             // 截图会在多屏机器上悄悄抓到别的位置。`w!` 会补上 PCWSTR 需要的终止符。
             let hdc_screen = CreateDCW(w!("DISPLAY"), PCWSTR::null(), PCWSTR::null(), None);
             if hdc_screen.is_invalid() {
-                return Err(Error::capture("CreateDC(\"DISPLAY\") failed (no display session?)"));
+                return Err(Error::capture(
+                    "CreateDC(\"DISPLAY\") failed (no display session?)",
+                ));
             }
-            let w = GetDeviceCaps(hdc_screen, HORZRES) as usize;
-            let h = GetDeviceCaps(hdc_screen, VERTRES) as usize;
+            let w = GetDeviceCaps(hdc_screen, HORZRES).max(0) as usize;
+            let h = GetDeviceCaps(hdc_screen, VERTRES).max(0) as usize;
             // 尺寸为 0 说明没有有效显示会话:必须早失败,否则会造出"位图 1x1 但
             // bmi/self.w/h 记 0"的残废实例(直到 grab_into 的 BitBlt/GetDIBits 才崩)。
             if w == 0 || h == 0 {
@@ -45,23 +47,35 @@ impl FastCap {
                     "CreateDC(\"DISPLAY\") reported a 0x0 desktop (no display session?)",
                 ));
             }
+            // GDI 的尺寸参数是 i32;负数或超上限会让 CreateCompatibleBitmap 失败,
+            // 而 BITMAPINFO 里的负高度又是"自顶向下"的约定,不能靠 as 隐式转换。
+            let (Ok(bw), Ok(bh)) = (i32::try_from(w), i32::try_from(h)) else {
+                let _ = DeleteDC(hdc_screen);
+                return Err(Error::capture("desktop dimensions exceed i32 (GDI limit)"));
+            };
             let hdc_mem = CreateCompatibleDC(hdc_screen);
             if hdc_mem.is_invalid() {
                 let _ = DeleteDC(hdc_screen);
                 return Err(Error::capture("CreateCompatibleDC failed"));
             }
-            let hbmp = CreateCompatibleBitmap(hdc_screen, w.max(1) as i32, h.max(1) as i32);
+            let hbmp = CreateCompatibleBitmap(hdc_screen, bw, bh);
             if hbmp.is_invalid() {
                 let _ = DeleteDC(hdc_mem);
                 let _ = DeleteDC(hdc_screen);
                 return Err(Error::capture("CreateCompatibleBitmap failed"));
             }
             let old = SelectObject(hdc_mem, hbmp);
+            if old.is_invalid() {
+                let _ = DeleteObject(hbmp);
+                let _ = DeleteDC(hdc_mem);
+                let _ = DeleteDC(hdc_screen);
+                return Err(Error::capture("SelectObject failed"));
+            }
 
             let mut bmi: BITMAPINFO = std::mem::zeroed();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w as i32;
-            bmi.bmiHeader.biHeight = -(h as i32); // 负 = 自顶向下,免去翻转
+            bmi.bmiHeader.biWidth = bw;
+            bmi.bmiHeader.biHeight = -bh; // 负 = 自顶向下,免去翻转;bh>0 故不会溢出
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = 0; // BI_RGB
@@ -89,22 +103,31 @@ impl FastCap {
     /// 代价是每次抓取多两次 `GetDeviceCaps` 调用,实测可忽略。
     fn resize_if_needed(&mut self) {
         unsafe {
-            let w = GetDeviceCaps(self.hdc_screen, HORZRES) as usize;
-            let h = GetDeviceCaps(self.hdc_screen, VERTRES) as usize;
+            let w = GetDeviceCaps(self.hdc_screen, HORZRES).max(0) as usize;
+            let h = GetDeviceCaps(self.hdc_screen, VERTRES).max(0) as usize;
             if w == 0 || h == 0 || (w == self.w && h == self.h) {
                 return;
             }
-            let new_hbmp = CreateCompatibleBitmap(self.hdc_screen, w as i32, h as i32);
+            let (Ok(bw), Ok(bh)) = (i32::try_from(w), i32::try_from(h)) else {
+                return; // 超出 GDI 的 i32 边界:沿用旧位图与旧尺寸。
+            };
+            let new_hbmp = CreateCompatibleBitmap(self.hdc_screen, bw, bh);
             if new_hbmp.is_invalid() {
                 // 建不出来就沿用旧对象,让后面的 BitBlt / GetDIBits 走正常报错路径。
                 return;
             }
-            // 换入新位图;被换出的那张此刻不属于任何 DC,可以安全删除。
-            SelectObject(self.hdc_mem, new_hbmp);
+            // 先确认换入成功:失败时新位图还没被任何 DC 选中,可以直接删;
+            // 旧位图仍挂在 DC 上,绝不能提前动它。
+            let prev = SelectObject(self.hdc_mem, new_hbmp);
+            if prev.is_invalid() {
+                let _ = DeleteObject(new_hbmp);
+                return;
+            }
+            // 被换出的那张此刻不属于任何 DC,可以安全删除。
             let _ = DeleteObject(self.hbmp);
             self.hbmp = new_hbmp;
-            self.bmi.bmiHeader.biWidth = w as i32;
-            self.bmi.bmiHeader.biHeight = -(h as i32); // 负 = 自顶向下
+            self.bmi.bmiHeader.biWidth = bw;
+            self.bmi.bmiHeader.biHeight = -bh; // 负 = 自顶向下
             self.w = w;
             self.h = h;
         }
@@ -118,28 +141,28 @@ impl FastCap {
     fn grab_into(&mut self, dst: &mut Vec<u8>) -> Result<()> {
         self.resize_if_needed();
         // 先保证长度:GetDIBits 按 bmi 从指针起直写 w*h*4 字节,缓冲短了就是堆溢出写。
-        dst.resize(self.w * self.h * 4, 0);
+        // 尺寸是 GDI 的 i32 量级,但走到裸指针前仍全部用受检转换与 checked 算术。
+        let bytes = self
+            .w
+            .checked_mul(self.h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::capture("desktop frame byte size overflow"))?;
+        let bw = i32::try_from(self.w)
+            .map_err(|_| Error::capture("desktop width exceeds i32 (GDI limit)"))?;
+        let bh = i32::try_from(self.h)
+            .map_err(|_| Error::capture("desktop height exceeds i32 (GDI limit)"))?;
+        let rows = u32::try_from(self.h)
+            .map_err(|_| Error::capture("desktop height exceeds u32 (GetDIBits limit)"))?;
+        dst.resize(bytes, 0);
         unsafe {
-            if BitBlt(
-                self.hdc_mem,
-                0,
-                0,
-                self.w as i32,
-                self.h as i32,
-                self.hdc_screen,
-                0,
-                0,
-                SRCCOPY,
-            )
-            .is_err()
-            {
+            if BitBlt(self.hdc_mem, 0, 0, bw, bh, self.hdc_screen, 0, 0, SRCCOPY).is_err() {
                 return Err(Error::capture("BitBlt failed"));
             }
             let ret = GetDIBits(
                 self.hdc_mem,
                 self.hbmp,
                 0,
-                self.h as u32,
+                rows,
                 Some(dst.as_mut_ptr() as *mut c_void),
                 &mut self.bmi,
                 DIB_RGB_COLORS,

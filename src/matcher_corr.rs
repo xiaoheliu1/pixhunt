@@ -340,11 +340,11 @@ mod tests {
             min_score: f32::NEG_INFINITY,
             ..CorrConfig::default()
         });
-        let hit = loose.find(&with_target, &t).expect("无门槛时真命中必须可见");
+        let hit = loose
+            .find(&with_target, &t)
+            .expect("无门槛时真命中必须可见");
         assert!(hit.score > 0.9, "真命中分数应很高: {}", hit.score);
-        let fake = loose
-            .find(&no_target, &t)
-            .expect("无门槛时假峰值也会返回");
+        let fake = loose.find(&no_target, &t).expect("无门槛时假峰值也会返回");
         assert!(
             fake.score < 0.5,
             "无目标帧的峰值应低于默认门槛 0.5,否则这条回归不成立(实测 {})",
@@ -353,7 +353,10 @@ mod tests {
 
         // 默认配置:高者留、低者拒。
         let m = CorrMatcher::new();
-        assert!(m.find(&with_target, &t).is_some(), "真命中不能被默认门槛削掉");
+        assert!(
+            m.find(&with_target, &t).is_some(),
+            "真命中不能被默认门槛削掉"
+        );
         assert!(
             m.find(&no_target, &t).is_none(),
             "低置信假峰值必须被默认 min_score 拦住"
