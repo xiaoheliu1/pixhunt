@@ -130,15 +130,16 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --features match-corr,parallel,tracing
 
-  # 声明了 rust-version = "1.88"(下限由 xcap 的 Linux 依赖 zbus 5 决定),那就真拿
-  # 1.88 编一次:否则 MSRV 声明会悄悄失真。只测默认 feature——开 `match-corr` 后
-  # corrmatch 的依赖(wide/safe_arch)目前要 1.89。也是 schedule 唯一跑的任务。
+  # 声明了 rust-version = "1.89",那就真拿 1.89 编一次:否则 MSRV 声明会悄悄失真。
+  # 2026-11-26 从 1.88 抬上来:Cargo.lock 不入库,CI 重新解析后上游 xcap 依赖漂到
+  # ashpd 0.14.3 / zbus 6.5.0(要 rustc ≥1.89),1.88 job 实测编译失败。
+  # 也是 schedule 唯一跑的任务。
   msrv:
-    name: build on MSRV (1.88)
+    name: build on MSRV (1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux system deps
         run: |

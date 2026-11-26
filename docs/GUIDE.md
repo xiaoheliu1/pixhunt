@@ -79,8 +79,8 @@ pixhunt 做的事只有一件:
 cargo --version
 ```
 
-- 如果显示类似 `cargo 1.88.0 (...)` → 已装好,跳到 2.2。
-  **注意数字必须 ≥ 1.88**,pixhunt 的最低要求(MSRV)是 Rust 1.88。太旧就更新:
+- 如果显示类似 `cargo 1.89.0 (...)` → 已装好,跳到 2.2。
+  **注意数字必须 ≥ 1.89**,pixhunt 的最低要求(MSRV)是 Rust 1.89。太旧就更新:
   ```powershell
   rustup update stable
   ```
@@ -405,7 +405,7 @@ Rust 的 `feature` 就是**编译时的可选开关**。库里写了很多代码
   trait object 不自动继承这两个标记),默认后端 `XCapCapture` 自己也不是 `Send`。想多线程就
   **每个线程各自 `build()` 一个 `Finder`**,把 `Template`(它 `Send + Sync`)clone 进线程;
   别把一个 `Finder` 在线程之间传递或塞进 `Arc`。
-- 开 `match-corr` 后编译下限变成 **Rust 1.89**(它的依赖 `wide`/`safe_arch` 要求),而默认功能是 1.88。
+- 默认功能与 `match-corr` 的编译下限都是 **Rust 1.89**(2026-11-26 起统一:上游 `xcap` 依赖的 `ashpd`/`zbus` 也已要求 1.89,原先默认功能 1.88 的口径已失效)。
 
 ### 6.3 怎么写 Cargo.toml / 命令行临时开
 
@@ -1988,11 +1988,11 @@ println!("后端报出的帧尺寸:{}x{}", frame.width, frame.height);
 
 ### 11.9 `error: rustc 1.8x is not supported by this package`
 
-pixhunt 声明的最低版本(MSRV)是 **1.88**;开 `match-corr` 后是 **1.89**(它的依赖要求)。
+pixhunt 声明的最低版本(MSRV)是 **1.89**(默认功能与 `match-corr` 相同)。
 
 ```powershell
 rustup update stable
-rustc --version        # 确认 ≥ 1.88
+rustc --version        # 确认 ≥ 1.89
 ```
 
 ### 11.10 在线文档(docs.rs)打不开或显示构建失败
@@ -2172,7 +2172,7 @@ pixhunt::template   Template
 | **金字塔(pyramid)** | 把图逐级缩小,先在低分辨率粗筛、再回高分辨率精修,省时间 |
 | **连通色块(Blob)** | 颜色都匹配、且彼此挨着(8-邻接)的一坨像素 |
 | **feature** | Cargo 的编译期可选开关,决定哪些代码/依赖被编进来 |
-| **MSRV** | Minimum Supported Rust Version,能编译本库的最低 Rust 版本(本库 1.88;开 `match-corr` 需 1.89) |
+| **MSRV** | Minimum Supported Rust Version,能编译本库的最低 Rust 版本(本库 1.89,默认功能与 `match-corr` 相同) |
 | **BGRA / RGBA** | 每像素 4 字节的存放顺序。不同截图方式给不同顺序,库内部自动映射 |
 | **stride** | 一行的字节数。本库固定 `width * 4`(无行末填充) |
 | **`Box<dyn Trait>`** | "把一个实现了该 trait 的东西放进盒子",让 `Finder` 不关心具体是哪个后端 |

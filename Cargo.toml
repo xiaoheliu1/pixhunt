@@ -4,8 +4,11 @@ version = "0.11.0"
 edition = "2021"
 # resolver 3:生成 Cargo.lock 时按 MSRV 选兼容的依赖版本,而不是无脑拿最新,
 # 否则 rust-version 声明会被上游依赖的新版本悄悄推翻(见 CI 的 msrv job)。
+# 2026-11-26:下限 1.88→1.89。Cargo.lock 不入库,CI 每次重新解析;上游 xcap 的依赖
+# 已漂到 ashpd 0.14.3 / zbus 6.5.0(均要求 rustc ≥1.89),1.88 job 实测编译失败。
+# 保住 1.88 只能逐个 pin 回旧 zbus,脆弱且下次还会漂;1.89 早已稳定,直接抬下限。
 resolver = "3"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Fast screen finding: template matching (RGB tolerance / ZNCC), color-blob search and wait/poll APIs, with pluggable capture backends (cross-platform xcap, plus Windows GDI / DXGI / PrintWindow window capture)."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/xiaoheliu1/pixhunt"
