@@ -14,6 +14,17 @@ use crate::Result;
 /// 只是后续反复扩容,不会当场失败。
 const MAX_TEMPLATE_PIXELS: usize = 40_000_000;
 
+/// 解码器**单次分配**的绝对上限(512 MiB)。
+///
+/// 像素数已由 [`MAX_TEMPLATE_PIXELS`] 封顶(4000 万),但每像素字节数取决于源格式:
+/// 8 位 RGBA 是 4、16 位 RGB 是 6、16 位 RGBA 是 8。4000 万 × 8 = 320 MiB 仍在上限
+/// 之内,这道上限挡的是"每像素字节数被文件头放大到离谱"的畸形输入(如 32 位浮点)。
+///
+/// 峰值内存约为 `像素数 × (每像素字节数 + 4)`:解码出的原格式缓冲,加上随后
+/// `to_rgba8` / `to_rgb8` 再分配的一份 8 位副本(16 位 RGBA 顶格时约 480 MiB)。
+/// 顶格模板本身已无实用价值(见 [`MAX_TEMPLATE_PIXELS`] 的说明),不为它再加限制。
+const MAX_TEMPLATE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// 一个**预筛锚点**:相对模板左上角的偏移 + 该点的期望 RGB。
 ///
 /// 锚点总是模板里真实存在(且未被掩掉)的像素,所以"真匹配处,每个锚点都在容差
@@ -98,6 +109,10 @@ impl Template {
     /// 若图片含 alpha 通道,`alpha == 0` 的像素会被标记为掩码跳过位
     /// (匹配时这些位置不比对)。
     ///
+    /// **16 位 PNG 也能载入**:解码预算按解码器报告的每像素字节数算(16 位 RGB 是 6、
+    /// RGBA 是 8),解码后统一转成 8 位 RGB —— 与屏幕帧的 8 位像素比对时取的是高位,
+    /// 不要指望 16 位原图能比 8 位模板多出精度。
+    ///
     /// 尺寸超过 4000 万像素(`MAX_TEMPLATE_PIXELS`)时返回 [`crate::Error::Image`]
     /// (变体 `Limits`)而不是继续解码,用于挡住"解压炸弹"式的超大图片。
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
@@ -113,9 +128,10 @@ impl Template {
 
         // `ImageReader::decode()` 会自动 `limits.reserve(decoder.total_bytes())`,
         // 但 `into_decoder()` 不会 —— 我们要复用 decoder 就必须自己钉住预算。
-        // 另外显式把 max_alloc 收到本 crate 的模板预算(默认 512MiB 远比 4000 万
-        // 像素 * 4 = 160MiB 宽),让解码器的中间分配也受同一上限约束。
-        let budget = Self::check_byte_budget(pixels, decoder.total_bytes())?;
+        // 预算按**解码器报告的每像素字节数**算(16 位 PNG 是 6 / 8,不是 4),
+        // 再把它同时交给 `max_alloc`,让解码器的中间分配也受同一上限约束。
+        let bpp = decoder.color_type().bytes_per_pixel() as usize;
+        let budget = Self::check_byte_budget(pixels, bpp, decoder.total_bytes())?;
         let mut limits = Limits::default();
         limits.max_alloc = Some(budget);
         let total = decoder.total_bytes();
@@ -184,12 +200,25 @@ impl Template {
         ))
     }
 
-    /// 解码器的输出字节数必须落在"像素数 × 4"的预算内。按 4 字节/像素算是为了
-    /// 覆盖 RGBA / 16bit 这类每像素超过 3 字节的格式;超过就拒绝,不让解码器先
-    /// 把大缓冲分配出来。返回预算本身,供 `Limits::reserve` 使用。
-    fn check_byte_budget(pixels: usize, total_bytes: u64) -> Result<u64> {
-        let budget = pixels.checked_mul(4).ok_or_else(Self::alloc_error)? as u64;
-        if total_bytes > budget {
+    /// 解码器的输出字节数必须落在"像素数 × **本格式实际**每像素字节数"的预算内。
+    ///
+    /// 这里**不能**按固定的 4 字节/像素算。16 位 PNG 的 RGB 是 6 字节/像素、RGBA 是
+    /// 8 字节/像素,固定 4 会把完全合法的图片当成超限直接拒掉:实测一张 8x8 的
+    /// RGB16 PNG 只有 147 字节,却在解码前被报 `Memory limit exceeded`(与 README
+    /// "支持 PNG" 的口径矛盾)。改成问解码器要真实值
+    /// ([`image::ColorType::bytes_per_pixel`]),预算就总是等于解码器实际要分配的
+    /// 大小,不会再误伤。
+    ///
+    /// 仍保留 [`MAX_TEMPLATE_BYTES`] 这道**绝对**上限:像素数已封顶,但每像素字节数
+    /// 由源格式决定,两者相乘不该被一个来自文件头的值无限放大。
+    ///
+    /// 返回预算本身,供 `Limits::reserve` 使用。
+    fn check_byte_budget(pixels: usize, bytes_per_pixel: usize, total_bytes: u64) -> Result<u64> {
+        let budget = pixels
+            .checked_mul(bytes_per_pixel)
+            .map(|n| n as u64)
+            .ok_or_else(Self::alloc_error)?;
+        if budget > MAX_TEMPLATE_BYTES || total_bytes > budget {
             return Err(Self::alloc_error());
         }
         Ok(budget)
@@ -623,6 +652,58 @@ mod tests {
         assert!(t.mask.is_none());
     }
 
+    /// 16 位 PNG 是**合法 PNG**,不能被解码前的字节预算拒掉。
+    ///
+    /// 回归:预算曾固定按 4 字节/像素算,而 16 位 RGB 要 6、16 位 RGBA 要 8,
+    /// 于是合法的 16 位图在解码前就被报 `Memory limit exceeded`(实测一张 8x8 的
+    /// RGB16 PNG 只有 147 字节),与 README "支持 PNG" 的口径矛盾。
+    #[test]
+    fn load_accepts_16bit_png() {
+        let path = temp_path("rgb16");
+        let img: image::ImageBuffer<image::Rgb<u16>, Vec<u16>> =
+            image::ImageBuffer::from_pixel(8, 8, image::Rgb([1000, 2000, 3000]));
+        img.save(&path).expect("写 16 位 RGB PNG");
+        let got = Template::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let t = got.expect("16 位 RGB PNG 是合法 PNG,应能载入");
+        assert_eq!((t.width, t.height), (8, 8));
+        assert_eq!(t.rgb.len(), 8 * 8 * 3);
+        assert!(t.mask.is_none(), "无 alpha 的 RGB16 不该产生掩码");
+    }
+
+    /// 16 位 RGBA(8 字节/像素)是这条预算最容易踩到的上限,单独验一遍。
+    #[test]
+    fn load_accepts_16bit_rgba_png() {
+        let path = temp_path("rgba16");
+        let img: image::ImageBuffer<image::Rgba<u16>, Vec<u16>> =
+            image::ImageBuffer::from_pixel(6, 5, image::Rgba([1000, 2000, 3000, 65535]));
+        img.save(&path).expect("写 16 位 RGBA PNG");
+        let got = Template::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let t = got.expect("16 位 RGBA PNG 应能载入");
+        assert_eq!((t.width, t.height), (6, 5));
+        assert_eq!(t.rgb.len(), 6 * 5 * 3);
+        // alpha 全不透明:有 alpha 通道但无透明像素,不该生成掩码。
+        assert!(t.mask.is_none());
+    }
+
+    /// README 声称支持 JPEG,而 JPEG 走的是与 PNG 不同的解码路径(多个内部缓冲),
+    /// 顺带验证收紧后的字节预算不会把它误伤。
+    #[test]
+    fn load_accepts_jpeg() {
+        let path =
+            std::env::temp_dir().join(format!("pixhunt_tpl_jpeg_{}.jpg", std::process::id()));
+        image::DynamicImage::new_rgb8(32, 24)
+            .save(&path)
+            .expect("写 JPEG");
+        let got = Template::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let t = got.expect("JPEG 应能载入");
+        assert_eq!((t.width, t.height), (32, 24));
+        assert_eq!(t.rgb.len(), 32 * 24 * 3);
+        assert!(t.mask.is_none());
+    }
+
     /// 换成单次 decoder 后,alpha→掩码这条分支也要走真实落盘路径验一遍。
     #[test]
     fn load_preserves_alpha_mask() {
@@ -672,15 +753,26 @@ mod tests {
     /// 直接测纯函数,避免为了造一张 240MiB 的真图把测试拖慢。
     #[test]
     fn byte_budget_rejects_oversized_decoder_output() {
-        let ok = Template::check_byte_budget(100, 100 * 4).expect("4 字节/像素应刚好通过");
+        // 预算 = 像素数 × **该格式实际**每像素字节数,不是固定 4。
+        let ok = Template::check_byte_budget(100, 4, 100 * 4).expect("8 位 RGBA 应刚好通过");
         assert_eq!(ok, 400);
-        let err = Template::check_byte_budget(100, 100 * 8).unwrap_err();
+        // 16 位 RGB 是 6 字节/像素:预算跟着变大,不再把合法图片误判成超限。
+        let ok16 = Template::check_byte_budget(100, 6, 100 * 6).expect("16 位 RGB 应通过");
+        assert_eq!(ok16, 600);
+        // 解码器声明的输出比预算还大 → 仍要拦。
+        let err = Template::check_byte_budget(100, 4, 100 * 8).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Image(image::ImageError::Limits(_))),
+            "应报成 ImageError::Limits,实际: {err}"
+        );
+        // 每像素字节数大到顶破绝对上限(4000 万 × 16 字节 = 640 MiB > 512 MiB)→ 拦。
+        let err = Template::check_byte_budget(MAX_TEMPLATE_PIXELS, 16, 0).unwrap_err();
         assert!(
             matches!(err, crate::Error::Image(image::ImageError::Limits(_))),
             "应报成 ImageError::Limits,实际: {err}"
         );
         // 乘法溢出的极端入参也不能悄悄放过去。
-        assert!(Template::check_byte_budget(usize::MAX, 0).is_err());
+        assert!(Template::check_byte_budget(usize::MAX, 2, 0).is_err());
     }
 
     /// 多项式 0xEDB88320 的 CRC-32(就是 PNG/zlib 用的那个),逐位算即可:
