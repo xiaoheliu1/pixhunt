@@ -598,6 +598,13 @@ impl Finder {
         self.region = region;
         self.cache_key = None;
         self.cache_result = None;
+        // `diff_since_last` 的基线也要一起作废:它的布局判定只看尺寸与通道序,
+        // **不含帧原点**。同尺寸平移 region 时(如 (0,0,24,24) → (100,100,24,24)),
+        // 旧基线与新帧尺寸一致,逐像素比的就是两块**不同的屏幕区域** —— 明明整片
+        // 都换了,却按"内容相同"回报 0(实测)。置空后下一次调用走"无基线"分支,
+        // 返回区域内全部像素数,正是文档承诺的"切换过 region 时保守视为全变";
+        // 代价只是切换后第一次多报一次全变,此后照常计数。
+        self.prev_frame = None;
         // 新区域重新给一次不相交提示的机会(见 `warn_if_region_offscreen`)。
         self.region_offscreen_warned = false;
     }
@@ -1379,6 +1386,41 @@ mod tests {
         // 基线已重建为同一布局,内容未变时应回到 0
         let d2 = f.diff_since_last(Rect::new(0, 0, 16, 16)).unwrap();
         assert_eq!(d2, 0);
+    }
+
+    #[test]
+    fn diff_since_last_rebaselines_on_same_size_region_shift() {
+        // 回归:region 只**平移**、尺寸不变时,旧基线里的像素属于另一块屏幕区域。
+        // 若布局判定只看 width/height/format 就逐像素比,会把"整片都换了"错报成 0。
+        // 用"对任意 region 都返回同样内容"的后端最能暴露这点:内容真的完全一致,
+        // 唯一能证明"换了区域"的线索就是原点。
+        struct AnyRegion;
+        impl Capture for AnyRegion {
+            fn grab(&mut self) -> Result<Frame> {
+                Ok(Frame::bgra8(24, 24, vec![7u8; 24 * 24 * 4]))
+            }
+            fn grab_region(&mut self, r: Rect) -> Result<Option<Frame>> {
+                Ok(Some(Frame::bgra8(
+                    r.width,
+                    r.height,
+                    vec![7u8; r.width * r.height * 4],
+                )))
+            }
+        }
+        let mut f = Finder::new(Box::new(AnyRegion), Box::new(RgbMatcher::new(0)));
+        f.set_region(Some(Rect::new(0, 0, 24, 24)));
+        assert_eq!(f.diff_since_last(Rect::new(0, 0, 24, 24)).unwrap(), 576);
+
+        // 同尺寸平移到 (100,100):旧基线必须作废,保守报告整片变化。
+        f.set_region(Some(Rect::new(100, 100, 24, 24)));
+        assert_eq!(
+            f.diff_since_last(Rect::new(100, 100, 24, 24)).unwrap(),
+            576,
+            "同尺寸平移 region 后不得拿旧区域的像素当基线"
+        );
+
+        // 新基线已按新原点重建,内容未变时回到正常计数。
+        assert_eq!(f.diff_since_last(Rect::new(100, 100, 24, 24)).unwrap(), 0);
     }
 
     /// 区域直抓、且**帧内容会随调用次数改变**的后端。区域原点非 0,专门用来踩
