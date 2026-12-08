@@ -592,10 +592,12 @@ cargo run --release --features capture-dxgi,capture-gdi --example find_on_screen
   目标显示器的倍率换算。混合 DPI 多屏下各后端绑定的显示器与原点也不一致,见下面
   "多显示器"一节。
 - **文档**:`cargo doc --no-deps --open` 看完整 API 注释。**docs.rs 上本 crate 的构建目前是
-  失败的**(`pixhunt-0.8.0` 在 docs.rs 的 builds 页显示 failed):原因是要编译依赖 `xcap`,
-  而 `xcap` 的构建脚本需要系统库(libclang / PipeWire headers 等),docs.rs 环境没有这些包,
-  不是本 crate 的代码问题。连带后果:在线文档里看不到 `CaptureKind::Gdi` / `Dxgi` /
-  `Window` / `Auto` 这些 Windows 专有变体 —— 想查这些请直接看本地文档或源码。
+  失败的**(`pixhunt-0.11.0` 在 docs.rs 的 builds 页同样显示 failed,0.8.0 起一直如此):
+  原因是要编译依赖 `xcap`,而 `xcap` 的构建脚本需要系统库(实测 0.11.0 挂在
+  `libspa-sys` 找不到 `libpipewire-0.3`;早期版本是 libclang / PipeWire headers 之类),
+  docs.rs 环境没有这些包,不是本 crate 的代码问题。连带后果:在线文档里看不到
+  `CaptureKind::Gdi` / `Dxgi` / `Window` / `Auto` 这些 Windows 专有变体 —— 想查这些
+  请直接看本地文档或源码。
 - **截图 ≠ 匹配**:两者是分开计时/分开的步骤,别把截图耗时算进算法。
 - **DXGI 限制**:RDP / 锁屏 / 无 GPU 时不可用,`CaptureKind::Auto` 会自动回退。
 - **Linux 系统依赖**:默认后端 xcap 在 X11 走 xcb、Wayland 走 PipeWire/Wayland,
