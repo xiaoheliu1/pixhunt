@@ -102,35 +102,35 @@ impl PrintCap {
     /// 再 `DeleteObject` 那张仍被 DC 选中的旧位图(删不掉),然后还把新尺寸写进
     /// `w/h/bmi` —— 从此 `GetDIBits` 永远返回 0,而下一次 `resize_if_needed` 又因为
     /// "尺寸没变"直接早退,这个实例**再也回不来**(即使 GDI 资源已经释放)。
-    fn resize_if_needed(&mut self) {
+    fn resize_if_needed(&mut self) -> (usize, usize) {
         let (w, h) = client_size(self.hwnd);
         if w == self.w && h == self.h {
-            return;
+            return (self.w, self.h);
         }
         if w == 0 || h == 0 {
             // 窗口被最小化/暂时没客户区:只记 0 尺寸,让 `grab_into` 报那句有用的错误。
             // 旧位图留在 DC 里不动 —— 等窗口恢复尺寸时再换入新的,那时旧的就绪可删。
             self.w = w;
             self.h = h;
-            return;
+            return (self.w, self.h);
         }
         let (Ok(bw), Ok(bh)) = (i32::try_from(w), i32::try_from(h)) else {
             // 尺寸超出 GDI 的 i32 边界:沿用旧位图与旧尺寸,下一帧再试。
-            return;
+            return (self.w, self.h);
         };
         unsafe {
             let new_hbmp = CreateCompatibleBitmap(self.hdc_win, bw, bh);
             if new_hbmp.is_invalid() {
                 // 建不出来就沿用旧对象与旧尺寸,下一帧再试;不能改 `w/h/bmi`,
                 // 否则位图尺寸与 bmi 不一致,错位画面不会自行恢复。
-                return;
+                return (self.w, self.h);
             }
             // 先确认能换入,再换:SelectObject 失败时新位图尚未被任何 DC 选中,
             // 这时可以直接删掉;旧位图还挂在 DC 上,不能提前动它。
             let prev = SelectObject(self.hdc_mem, new_hbmp);
             if prev.is_invalid() {
                 let _ = DeleteObject(new_hbmp);
-                return;
+                return (self.w, self.h);
             }
             // 被换出的那张此刻已不属于任何 DC,这时才能删。
             let _ = DeleteObject(self.hbmp);
@@ -139,14 +139,18 @@ impl PrintCap {
         }
         self.w = w;
         self.h = h;
+        (self.w, self.h)
     }
 
     /// PrintWindow 渲染客户区到内存位图,再 `GetDIBits` 直写 `dst`(BGRA)。
     ///
+    /// **调用前必须先调 [`resize_if_needed`](Self::resize_if_needed)**,并按它返回的
+    /// 尺寸备好 `dst`。这里**不再自己 resize**:再量一次的话,若两次之间客户区尺寸
+    /// 变了,写出的字节数就与调用方声明的 `(w,h)` 不符。
+    ///
     /// 句柄有效性由两个公开入口(`Capture::grab` / `Capture::grab_into`)在调用
     /// 前统一校验,这里不重复查。
     fn grab_into(&mut self, dst: &mut Vec<u8>) -> Result<()> {
-        self.resize_if_needed();
         if self.w == 0 || self.h == 0 {
             return Err(Error::capture(
                 "window has an empty client area (minimized?)",
@@ -283,26 +287,25 @@ impl WindowCapture {
 impl Capture for WindowCapture {
     fn grab(&mut self) -> Result<Frame> {
         check_hwnd(self.inner.hwnd)?;
-        self.inner.resize_if_needed();
-        let (w, h) = (self.inner.w, self.inner.h);
+        // 尺寸**只取一次**:`resize_if_needed` 返回的就是接下来写入缓冲所用的权威
+        // 尺寸,`WindowCap::grab_into` 内部不再重新测量。
+        let (w, h) = self.inner.resize_if_needed();
         if w == 0 || h == 0 {
             return Err(Error::capture(
                 "window has an empty client area (minimized?)",
             ));
         }
-        let bytes = w
-            .checked_mul(h)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| Error::capture("window frame byte size overflow"))?;
-        let mut pixels = vec![0u8; bytes];
+        // 缓冲长度由 WindowCap::grab_into 负责扩到 w*h*4,这里不必先填一遍零。
+        let mut pixels = Vec::new();
         self.inner.grab_into(&mut pixels)?;
         Ok(Frame::bgra8(w, h, pixels))
     }
 
     fn grab_into(&mut self, dst: &mut Frame) -> Result<bool> {
         check_hwnd(self.inner.hwnd)?;
-        self.inner.resize_if_needed();
-        let (w, h) = (self.inner.w, self.inner.h);
+        // 尺寸只取一次,并用它同时定下 `Frame` 的宽高与缓冲长度 —— 两者出自同一次
+        // 测量,不可能对不上(旧代码内外各量一次,中间客户区尺寸一变就脱节)。
+        let (w, h) = self.inner.resize_if_needed();
         if w == 0 || h == 0 {
             return Err(Error::capture(
                 "window has an empty client area (minimized?)",

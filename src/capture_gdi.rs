@@ -92,36 +92,37 @@ impl FastCap {
         }
     }
 
-    fn size(&self) -> (usize, usize) {
-        (self.w, self.h)
-    }
-
-    /// 桌面尺寸变化(改分辨率、改缩放比例、切换主显示器、RDP 重连)后重建位图与 bmi。
+    /// 桌面尺寸变化(改分辨率、改缩放比例、切换主显示器、RDP 重连)后重建位图与 bmi,
+    /// 返回**此后写入缓冲所用的权威尺寸**。
     ///
     /// 不处理的话后果很隐蔽:位图还是旧尺寸,`BitBlt` 只填旧区域、`GetDIBits` 又按旧
     /// `bmi` 读,画面从此**错位且不会自行恢复**,除非重建整个 `GdiCapture`。
     /// 代价是每次抓取多两次 `GetDeviceCaps` 调用,实测可忽略。
-    fn resize_if_needed(&mut self) {
+    ///
+    /// 返回值是给调用方"只量一次"用的:重建失败时返回的仍是**当前实际生效**的旧尺寸,
+    /// 而不是刚才量到、却没换上的新尺寸 —— 后者会让调用方按新尺寸备缓冲、实际写入旧
+    /// 尺寸的数据,`Frame.width/height` 与 `pixels` 长度就此脱节。
+    fn resize_if_needed(&mut self) -> (usize, usize) {
         unsafe {
             let w = GetDeviceCaps(self.hdc_screen, HORZRES).max(0) as usize;
             let h = GetDeviceCaps(self.hdc_screen, VERTRES).max(0) as usize;
             if w == 0 || h == 0 || (w == self.w && h == self.h) {
-                return;
+                return (self.w, self.h);
             }
             let (Ok(bw), Ok(bh)) = (i32::try_from(w), i32::try_from(h)) else {
-                return; // 超出 GDI 的 i32 边界:沿用旧位图与旧尺寸。
+                return (self.w, self.h); // 超出 GDI 的 i32 边界:沿用旧位图与旧尺寸。
             };
             let new_hbmp = CreateCompatibleBitmap(self.hdc_screen, bw, bh);
             if new_hbmp.is_invalid() {
                 // 建不出来就沿用旧对象,让后面的 BitBlt / GetDIBits 走正常报错路径。
-                return;
+                return (self.w, self.h);
             }
             // 先确认换入成功:失败时新位图还没被任何 DC 选中,可以直接删;
             // 旧位图仍挂在 DC 上,绝不能提前动它。
             let prev = SelectObject(self.hdc_mem, new_hbmp);
             if prev.is_invalid() {
                 let _ = DeleteObject(new_hbmp);
-                return;
+                return (self.w, self.h);
             }
             // 被换出的那张此刻不属于任何 DC,可以安全删除。
             let _ = DeleteObject(self.hbmp);
@@ -131,15 +132,19 @@ impl FastCap {
             self.w = w;
             self.h = h;
         }
+        (self.w, self.h)
     }
 
     /// 抓一帧,BGRA 直接写入 `dst`。`dst` 会被就地扩到 `w*h*4`(长度已够时
     /// `resize` 是 no-op,复用原容量、不重新分配)。
     ///
+    /// **调用前必须先调 [`resize_if_needed`](Self::resize_if_needed)**,并按它返回的
+    /// 尺寸备好 `dst`。这里**不再自己 resize**:再量一次的话,若两次之间分辨率变了,
+    /// 写出的字节数就与调用方声明的 `(w,h)` 不符(旧代码正是这么错的)。
+    ///
     /// GDI 失败返回 `Err` 而**不是 panic**:显示器休眠、分辨率切换、无人登录的
     /// 活动会话等瞬态场景都是可恢复错误,不该让调用方进程跟着崩。
     fn grab_into(&mut self, dst: &mut Vec<u8>) -> Result<()> {
-        self.resize_if_needed();
         // 先保证长度:GetDIBits 按 bmi 从指针起直写 w*h*4 字节,缓冲短了就是堆溢出写。
         // 尺寸是 GDI 的 i32 量级,但走到裸指针前仍全部用受检转换与 checked 算术。
         let bytes = self
@@ -208,10 +213,10 @@ impl GdiCapture {
 
 impl Capture for GdiCapture {
     fn grab(&mut self) -> Result<Frame> {
-        // 先跟到当前桌面尺寸再取尺寸:`FastCap::grab_into` 自己也会 resize,它跑在
-        // 前面时才能交出与缓冲一致的尺寸(见 `grab_into` 的说明)。
-        self.inner.resize_if_needed();
-        let (w, h) = self.inner.size();
+        // 尺寸**只取一次**:`resize_if_needed` 返回的就是接下来写入缓冲所用的权威
+        // 尺寸,`FastCap::grab_into` 内部不再重新测量(旧代码两边各量一次,两次之间
+        // 分辨率一变,`Frame` 声明的宽高就与像素长度脱节)。
+        let (w, h) = self.inner.resize_if_needed();
         // 缓冲由 FastCap::grab_into 负责扩到 w*h*4,这里不必先填一遍零。
         let mut pixels = Vec::new();
         self.inner.grab_into(&mut pixels)?;
@@ -220,15 +225,11 @@ impl Capture for GdiCapture {
     }
 
     fn grab_into(&mut self, dst: &mut Frame) -> Result<bool> {
-        // 顺序不能反!`FastCap::grab_into` 开头会 `resize_if_needed()`,并把
-        // `dst.pixels` 按**它自己的**新尺寸 `resize`。如果像旧代码那样先读旧尺寸,
-        // 分辨率一变(改分辨率 / 改缩放 / 切主屏 / RDP 重连)就会出现
-        // `dst.width*height` 是新尺寸而像素是旧尺寸(或反过来)的帧:
-        // 前者是静默的错位画面(行距对不上,匹配结果乱跳),后者会在
-        // 匹配路径的切片下标上直接 panic —— 与本文件"GDI 失败返 Err 而不是 panic"
-        // 的约定相违。先 resize 再取尺寸,两边就总是同一个值。
-        self.inner.resize_if_needed();
-        let (w, h) = self.inner.size();
+        // 尺寸只取一次,并用它同时定下 `Frame` 的宽高与缓冲长度 —— 两者出自同一次
+        // 测量,不可能对不上。分辨率一变(改分辨率 / 改缩放 / 切主屏 / RDP 重连)时
+        // 若两边各自测量,就会得到"声明新尺寸、像素旧尺寸"(静默错位画面)或反过来
+        // (匹配路径切片下标 panic)的帧。
+        let (w, h) = self.inner.resize_if_needed();
         dst.prepare_bgra(w, h);
         self.inner.grab_into(&mut dst.pixels)?;
         debug_assert_eq!(dst.pixels.len(), w * h * 4, "抓屏写出的帧尺寸与缓冲不一致");
