@@ -51,6 +51,7 @@ if let Some(m) = finder.find_on_screen(&tpl)? {
 | `capture-gdi` | `GdiCapture`(复用 DC + BitBlt,输出 BGRA) | 仅 Windows |
 | `capture-dxgi` | `DxgiCapture`(桌面复制,GPU 取帧) | 仅 Windows |
 | `capture-window` | `WindowCapture`(PrintWindow 截单个窗口客户区,遮挡也可截)+ `CaptureKind::WindowByTitle` | 仅 Windows |
+| `capture-windows` | 便捷元 feature = 上面三个 Windows 后端一次开齐(`capture-gdi` + `capture-dxgi` + `capture-window`) | 仅 Windows |
 | `match-corr` | `CorrMatcher`(corrmatch 的 ZNCC,灰度;调参见 `CorrConfig`) | 跨平台 |
 | `parallel` | `RgbMatcher` 按行并行(find / find_all,rayon);`CorrMatcher` 分层搜索。**例外**:平坦画面的 `find_all` 里并行帮不上忙,库里会自己退回串行流式(见 v0.8.2 变更) | 跨平台 |
 | `tracing` | trace 级诊断事件(截图耗时、缓存跳过、命中与否、长轮询每 5 秒一条进度);关闭零开销 | 跨平台 |
@@ -74,12 +75,13 @@ let mut finder = Finder::builder()
 ## 后端与算法怎么选
 | 截图后端 | 特点 | 成本(1920x1200 实测) |
 | --- | --- | --- |
-| `Monitor`(xcap) | 跨平台保底;唯一支持**区域直抓**的后端 | 全屏 ~34ms / 400x300 区域 ~16.5ms |
-| `Gdi` | 复用 DC + BitBlt + 免翻转 | 全屏 ~32ms |
+| `Monitor`(xcap) | 跨平台保底;支持**区域直抓**(显示器原点为 (0,0) 时) | 全屏 ~34ms / 400x300 区域 ~16.5ms |
+| `Gdi` | 复用 DC + BitBlt + 免翻转;支持**区域直抓**(主屏原点 (0,0)) | 全屏 ~32ms / 区域更小 |
 | `Dxgi` | 桌面复制,GPU 取帧 + 静态帧跳过 | 全屏 ~16ms(无新帧时更低) |
 
 (以上为同一台 1920x1200 桌面、`--release`、连续取帧的中位数;`xcap` / `Gdi` 走 GDI
-路径,量级接近,`xcap` 的价值在于跨平台 + 区域直抓。)
+路径,量级接近,`xcap` 的价值在于跨平台。`Monitor` 与 `Gdi` 都支持区域直抓,小区域找图
+能省掉整屏拷贝 —— 实测 400x300 从 ~47ms 端到端降到 ~20ms。)
 
 | 匹配算法 | 适合 | 特点 |
 | --- | --- | --- |
@@ -124,10 +126,22 @@ use pixhunt::{Finder, CaptureKind, MatchKind, Template, WindowCapture};
 
 // 4) 轮询等待:等按钮出现(命中即返回,超时返回 None);等遮罩消失同理。
 //    timeout 没有上限,写多久就等多久(传 Duration::MAX = 永不超时,不会 panic);
-//    但里面没有中途叫停的通道——要能随时收手就自己拿 find_on_screen 组循环。
 //    静态画面会被跳过搜索:DXGI 后端自己上报,或设了 region 时由库里逐字节比对区域帧。
 let m = finder.find_until(&tpl, Duration::from_secs(10), Duration::from_millis(50))?;
 let gone = finder.wait_gone(&loading_tpl, Duration::from_secs(30), Duration::from_millis(100))?;
+
+// 4b) 可取消轮询(v0.11+):传一个 cancel 闭包,随时叫停,不会被"卡"在长等待里。
+//     每轮搜索前问一次 cancel,返回 true 即以 PollOutcome::Cancelled 收手。
+use pixhunt::PollOutcome;
+use std::sync::atomic::{AtomicBool, Ordering};
+let stop = AtomicBool::new(false);
+match finder.find_until_with(&tpl, Duration::from_secs(30), Duration::from_millis(50),
+                             || stop.load(Ordering::Relaxed))? {
+    PollOutcome::Done(m)    => println!("命中 ({}, {})", m.x, m.y),
+    PollOutcome::TimedOut   => println!("超时未出现"),
+    PollOutcome::Cancelled  => println!("用户叫停"),
+}
+// wait_gone_with 同理:PollOutcome<()>,Done(()) = 目标已消失。
 
 // 5) 窗口级截图(Windows, feature `capture-window`):PrintWindow 渲染客户区,
 //    窗口被遮挡也能截;返回坐标为窗口相对。也可用 CaptureKind::Window(hwnd)。
@@ -135,6 +149,50 @@ let cap = WindowCapture::from_title("无标题 - 记事本")?;
 let mut finder = Finder::new(Box::new(cap), Box::new(pixhunt::RgbMatcher::new(25)));
 let m = finder.find_on_screen(&tpl)?; // 相对该窗口客户区的坐标
 ```
+
+## 本轮新增能力(v0.11 增量)
+- **`Template::load_from_memory(&[u8])`**:`include_bytes!` 把模板编进二进制时用,语义与
+  `load(path)` 完全一致(alpha→掩码、尺寸/字节预算照旧施加)。
+- **`CorrMatcher::try_find` / `try_find_all`**:返回 `Result` 的明确错误入口。此前带掩码
+  模板在 `CorrMatcher` 下只有 `debug_assert!`,release 会静默把被掩像素算进 ZNCC 给出
+  错误坐标;现在 `try_*` 明确报错,trait 的 `find`/`find_all` 则退化为未命中/空并打 warn。
+- **`CorrMatcher` 实现 `find_all`**:此前它只返回 1 个,导致 `find_on_screen` 的"唯一性
+  守卫"(`find_all_on_screen(&tpl, 2)`)在 Corr 下恒判唯一;现在借 corrmatch 的 topk +
+  模板尺寸非重叠抑制给出多个结果,按 (y,x) 升序。
+- **颜色搜索缓存**:`find_color_on_screen` 现在和 `find_on_screen` 一样,画面未变且 spec /
+  `min_area` / region / 帧几何不变时复用上次结果,轮询状态灯/血条省掉重复扫描。
+- **GDI 区域直抓**:`GdiCapture` 也实现了 `grab_region`(此前只有 xcap),主屏原点 (0,0)
+  时只搬 w×h,小区域找图省一次整屏拷贝。
+- **`capture-windows` 元 feature**:一行开启 GDI + DXGI + Window 三个 Windows 后端。
+
+```rust
+use pixhunt::{Template, CorrMatcher, Matcher, Frame};
+let bytes = include_bytes!("assets/button.png");
+let tpl = Template::load_from_memory(bytes)?;
+let finder_frame = Frame::rgba8(1, 1, vec![0u8; 4]); // 示意,实际用真帧
+let corr = CorrMatcher::new();
+// 带掩码模板用 try_find 拿到明确错误,而不是静默算错:
+if let Err(e) = corr.try_find(&finder_frame, &tpl) {
+    eprintln!("Corr 拒绝该模板: {e}");
+}
+```
+
+### 测量入口与"先测量再决定"的两件事
+- `examples/measure_capture.rs`:公开 API 计时各截图后端(需 Windows 桌面会话),回答
+  "端到端大头是不是截图"。本机实测 GDI `find_on_screen` ~36ms —— 截图确是大头。
+- `examples/measure_scale.rs`:模板按 100% 截取、目标按 110%/125%/150% 放大后贴进帧,
+  看 Rgb / ZNCC 还能否命中。本机实测 **100% 命中,110%/125%/150% 全部落空(RGB 与 ZNCC
+  都是)** —— 印证"模板必须与运行时同缩放倍率截取"。多尺度容错暂不进库:做之前要先解决
+  插值质量/误判/耗时,且 ZNCC 金字塔并未带来宣传中的"抗轻微缩放"能力(10% 就断了)。
+- **DXGI 脏矩形更新**:暂不实施。理由:16ms 的大头是 `AcquireNextFrame` 等待 + `Map`
+  的 GPU 同步,脏矩形只省"整帧行拷贝"一段;且本机是 RDP/无桌面会话,DXGI 复制对象
+  不可用,无法在本地验证收益。`measure_capture.rs` 可在有 GPU 的机器上跑出对比数字,
+  再决定是否值得引入 MoveRects / 模式切换回退整帧的复杂度。
+  为把"行拷贝到底占多少"量化,开 feature `tracing` 后 `DxgiCapture::grab_into` 每帧会
+  发一条 `target="pixhunt"`、`op="dxgi_stages"` 的 trace,字段:`acq_us`(等新帧)、
+  `copy_us`(CopyResource+ReleaseFrame)、`map_us`(Map 的 GPU 同步)、`rows_us`(行拷贝)、
+  `total_us`。判读:若 `rows_us` 在 `total_us` 里占比很小(<10%),脏矩形就省不出东西,
+  不必做。埋点关闭时零开销(连时间戳都不取)。
 
 ## 与键鼠操作的关系(生态分工)
 pixhunt 专注做**眼睛**(截图 + 定位),不做"手"——点击/输入交给
@@ -394,7 +452,8 @@ crate 自带 bench 的口径(同一台机器,HEAD 快照与改动版**交替**�
   多久;`Duration::ZERO` 是只看一眼(`interval` 传 ZERO 曾是"圈间不额外睡",**v0.11 起改为
   直接报 `Err`**,见"升级到 v0.11");轮询中**没有中途
   叫停的通道**——只有"命中""到点""截图报错"三个出口,要"等很久又能随时收手"得自己拿
-  `find_on_screen` 组循环。`docs/GUIDE.md` 开头那句"等一个按钮出现(最多等 10 秒)"是把
+  `find_on_screen` 组循环(本轮起新增了 `find_until_with` / `wait_gone_with` 可取消版本,
+  见"本轮新增能力")。`docs/GUIDE.md` 开头那句"等一个按钮出现(最多等 10 秒)"是把
   示例当上限写了,已改;依赖示例里残留的 `0.9` 也全部跟到 `0.10`。
 - 上面两句都补了能**当场跑**的测试:`Duration::ZERO` 两条用"数拍了多少次"的 mock 钉住
   "确实只拍一帧";进度日志那条装了个自己写的假订阅器(不多一个依赖),收到
@@ -504,7 +563,7 @@ crate 自带 bench 的口径(同一台机器,HEAD 快照与改动版**交替**�
   ~151ms 在本机没能复现,已按复测值改掉),`max=1` ~0.6ms —— v0.8.2 又把它们压到
   **~9.9ms** 与 **~0.7µs**,见上面 v0.8.2 一节。
   `max` 给 0 的旧代码不会变错,只是从"卡住半小时"变成能跑完。
-- **设了 `region` 且后端支持区域直抓(目前只有 `XCapCapture`)时,静态帧缓存开始生效**。
+- **设了 `region` 且后端支持区域直抓(`XCapCapture`,以及本轮起 `GdiCapture`)时,静态帧缓存开始生效**。
   此前这条路径把每帧都当"画面变了",于是"盯着一小块反复轮询"时缓存 100% 失效(实测静态
   画面连查 3 次搜 3 次,现在搜 1 次)。复用结果与重新搜一遍**完全一致**。`Gdi`/`Dxgi`/
   `Window` 走全屏路径,`changed` 由后端自己报,不受影响。
@@ -591,13 +650,13 @@ cargo run --release --features capture-dxgi,capture-gdi --example find_on_screen
   物理像素的屏幕帧);命中坐标要交给 `SetCursorPos` 等逻辑坐标 API 时,调用方自行按
   目标显示器的倍率换算。混合 DPI 多屏下各后端绑定的显示器与原点也不一致,见下面
   "多显示器"一节。
-- **文档**:`cargo doc --no-deps --open` 看完整 API 注释。**docs.rs 上本 crate 的构建目前是
-  失败的**(`pixhunt-0.11.0` 在 docs.rs 的 builds 页同样显示 failed,0.8.0 起一直如此):
-  原因是要编译依赖 `xcap`,而 `xcap` 的构建脚本需要系统库(实测 0.11.0 挂在
-  `libspa-sys` 找不到 `libpipewire-0.3`;早期版本是 libclang / PipeWire headers 之类),
-  docs.rs 环境没有这些包,不是本 crate 的代码问题。连带后果:在线文档里看不到
-  `CaptureKind::Gdi` / `Dxgi` / `Window` / `Auto` 这些 Windows 专有变体 —— 想查这些
-  请直接看本地文档或源码。
+- **文档**:`cargo doc --no-deps --open` 看完整 API 注释。docs.rs 的构建配置已修正:
+  `[package.metadata.docs.rs]` 从 `all-features = true` 改为 `default-features = false`
+  + 核心 feature(`match-corr` / `parallel` / `tracing`),不再拉入需要系统库的 `xcap`
+  (0.8.0 起 docs.rs 一直因 `xcap` 的 `libpipewire` 依赖构建失败、在线文档 404)。核心
+  API 文档现在能在线构建。**注意**:`CaptureKind::Gdi` / `Dxgi` / `Window` / `Auto` 这些
+  Windows 专有变体受 `cfg(windows)` 门控,docs.rs 在 Linux 上构建,它们仍不会出现在线
+  文档里 —— 想查这些请直接看本地文档或源码。
 - **截图 ≠ 匹配**:两者是分开计时/分开的步骤,别把截图耗时算进算法。
 - **DXGI 限制**:RDP / 锁屏 / 无 GPU 时不可用,`CaptureKind::Auto` 会自动回退。
 - **Linux 系统依赖**:默认后端 xcap 在 X11 走 xcb、Wayland 走 PipeWire/Wayland,

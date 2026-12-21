@@ -72,6 +72,33 @@ pub enum MatchKind {
     CorrWith(CorrConfig),
 }
 
+/// [`Finder::find_until_with`] / [`Finder::wait_gone_with`] 的退出原因。
+///
+/// 可取消轮询比不可取消的多一个出口:调用方传进来的 `cancel` 闭包返回 `true` 时
+/// [立即停止](PollOutcome::Cancelled),与"命中""超时"区分开,脚本能据此决定是
+/// 继续、报错还是走别的分支。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollOutcome<T> {
+    /// 等待的目标状态达成:`find_until_with` 里是命中(带坐标),`wait_gone_with`
+    /// 里是目标消失(带 `()`,仅表示"达成")。
+    Done(T),
+    /// 超时,目标状态未达成。
+    TimedOut,
+    /// `cancel` 闭包返回 `true`,中途叫停。
+    Cancelled,
+}
+
+/// `poll` 内部的退出结果,比公开 [`PollOutcome`] 多带一层"最后一次命中",供
+/// 不可取消的 `find_until` / `wait_gone` 还原旧的返回口径。
+enum PollEnd {
+    /// 等待的目标状态达成(命中 / 消失)。
+    Satisfied(Option<Match>),
+    /// 超时,附带最后一次结果(旧 API 要把它照常返回)。
+    TimedOut(Option<Match>),
+    /// 取消回调叫停。
+    Cancelled,
+}
+
 /// 组装好的找图器。内部**复用一个 [`Frame`]**,逐帧查找不再重复分配像素缓冲。
 ///
 /// **线程安全:`Finder` 既不是 `Send` 也不是 `Sync`**(本机 rustc 实测)。原因在它
@@ -90,6 +117,9 @@ pub struct Finder {
     prev_frame: Option<Frame>,
     cache_key: Option<u64>,
     cache_result: Option<Option<Match>>,
+    /// 颜色搜索缓存:键含 spec / min_area / region / 帧几何,只在画面未变时复用。
+    color_cache_key: Option<u64>,
+    color_cache_result: Option<Vec<ColorBlob>>,
     /// region 与画面不相交是否已经 warn 过(避免轮询刷屏)。
     region_offscreen_warned: bool,
 }
@@ -113,6 +143,8 @@ impl Finder {
             prev_frame: None,
             cache_key: None,
             cache_result: None,
+            color_cache_key: None,
+            color_cache_result: None,
             region_offscreen_warned: false,
         }
     }
@@ -152,9 +184,9 @@ impl Finder {
     /// 帧 + 48x48 模板、`--release` 纯匹配 15 次取中位:命中两处时 ~3.3ms 串行 / ~2.2ms
     /// 开 `parallel`;而"确实唯一"时必须扫完整帧才敢下结论,~4.7ms / ~3.1ms)。如果模板
     /// 是从大片纯色里裁的、屏幕上**到处**都匹配,它扫到第 2 行就收工,比上面还便宜三个
-    /// 数量级(同尺寸纯色帧实测 ~1µs)。⚠️ 唯一的例外是 `MatchKind::Corr`:
-    /// `CorrMatcher`(feature `match-corr`)没有覆写 [`Matcher::find_all`],
-    /// 永远只返回 1 个,这个守卫在它下面**恒判"唯一"**。
+    /// 数量级(同尺寸纯色帧实测 ~1µs)。内置的两个匹配器(`RgbMatcher` 与 feature
+    /// `match-corr` 下的 `CorrMatcher`)都已覆写 [`Matcher::find_all`],这个守卫在它们下
+    /// 都能真正数出多个命中;自己实现 `Matcher` 且没覆写 `find_all` 的才会恒判"唯一"。
     pub fn find_on_screen(&mut self, tpl: &Template) -> Result<Option<Match>> {
         let _t0 = px_timer!();
         let (changed, origin) = self.grab_scoped()?;
@@ -190,13 +222,29 @@ impl Finder {
     /// 截一屏并按**颜色范围**找连通色块(不需要模板):`spec.tolerance` 为每
     /// 通道最大绝对差,`min_area` 过滤碎点;返回按 (y, x) 排序的 [`ColorBlob`]。
     /// 血条 / 状态灯 / 高亮区这类"只有颜色、没有模板"的场景用它。
+    ///
+    /// 和 [`Finder::find_on_screen`] 一样:后端报告画面未变、且颜色 spec / `min_area` /
+    /// 区域 / 帧几何都与上次相同,就直接复用上次结果、跳过整屏扫描。轮询状态灯 / 血条
+    /// 时省掉重复扫描。
     pub fn find_color_on_screen(
         &mut self,
         spec: &ColorSpec,
         min_area: usize,
     ) -> Result<Vec<ColorBlob>> {
         let _t0 = px_timer!();
-        let (_, origin) = self.grab_scoped()?;
+        let (changed, origin) = self.grab_scoped()?;
+        let key = self.color_key_of(spec, min_area);
+        if !changed && self.color_cache_key == Some(key) {
+            if let Some(prev) = &self.color_cache_result {
+                px_trace!(
+                    op = "find_color_on_screen",
+                    cache_hit = true,
+                    blobs = prev.len(),
+                    elapsed_us = _t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0),
+                );
+                return Ok(prev.clone());
+            }
+        }
         let region = self.search_rect(origin);
         let mut blobs = color::find_blobs(&self.frame, spec, region, min_area);
         if origin != (0, 0) {
@@ -206,6 +254,8 @@ impl Finder {
                 b.bounds.y += origin.1 as usize;
             }
         }
+        self.color_cache_key = Some(key);
+        self.color_cache_result = Some(blobs.clone());
         px_trace!(
             op = "find_color_on_screen",
             backend = self.capture.backend(),
@@ -235,8 +285,7 @@ impl Finder {
     ///
     /// ⚠️ 一旦进来就**没有中途叫停的通道**:只有"命中""到点""截图报错"三个出口,期间
     /// 既没有回调也读不到任何外部标志(想按个键就收手、想让取消生效,这里做不到)。
-    /// 等得又久又要能随时停,就别用它:自己拿 [`Finder::find_on_screen`] 组循环,每圈去问
-    /// 你自己的条件(截图失败照样是 `Err`,和这里同口径)。
+    /// 要能随时停就用 [`Finder::find_until_with`](传一个取消回调)。
     ///
     /// 等待过程的可见性:开 feature `tracing` 时,每等满 5 秒会多一条
     /// `op = "poll_progress"` 的 trace(已等了多久、拍了几次)。进度在每轮搜索结束后
@@ -247,7 +296,11 @@ impl Finder {
         timeout: Duration,
         interval: Duration,
     ) -> Result<Option<Match>> {
-        let m = self.poll(tpl, timeout, interval, true, POLL_PROGRESS)?;
+        let end = self.poll(tpl, timeout, interval, true, POLL_PROGRESS, || false)?;
+        let m = match end {
+            PollEnd::Satisfied(m) | PollEnd::TimedOut(m) => m,
+            PollEnd::Cancelled => unreachable!("find_until 的 cancel 恒 false"),
+        };
         px_trace!(
             op = "find_until",
             result = if m.is_some() { "hit" } else { "timeout" },
@@ -256,39 +309,97 @@ impl Finder {
         Ok(m)
     }
 
+    /// [`Finder::find_until`] 的**可取消**版本:每轮开始前问一次 `cancel`,它返回 `true`
+    /// 就立刻以 [`PollOutcome::Cancelled`] 收手,不再截图/找图。
+    ///
+    /// 回调在**每轮搜索之前**检查,所以取消延迟 ≈ 一个 `interval`(正在睡的那一段
+    /// 会睡完;想更灵敏就把 `interval` 调小)。回调里做任何事都可以,库只借它读一个
+    /// bool;不要在里面做耗时操作,那会直接拖慢轮询。
+    ///
+    /// 其余语义(超长 timeout 视为永不超时、`Duration::ZERO` 只看一眼、
+    /// `interval == ZERO` 报错)与 [`Finder::find_until`] 完全一致。
+    ///
+    /// ```no_run
+    /// # use pixhunt::{Finder, Template, PollOutcome};
+    /// # use std::sync::atomic::{AtomicBool, Ordering};
+    /// # fn demo(f: &mut Finder, tpl: &Template, stop: &AtomicBool) {
+    /// match f.find_until_with(tpl, std::time::Duration::from_secs(30),
+    ///                         std::time::Duration::from_millis(100),
+    ///                         || stop.load(Ordering::Relaxed)).unwrap() {
+    ///     PollOutcome::Done(m) => println!("在 ({}, {}) 命中", m.x, m.y),
+    ///     PollOutcome::TimedOut => println!("30 秒没等到"),
+    ///     PollOutcome::Cancelled => println!("用户按了停止"),
+    /// }
+    /// # }
+    /// ```
+    pub fn find_until_with(
+        &mut self,
+        tpl: &Template,
+        timeout: Duration,
+        interval: Duration,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<PollOutcome<Match>> {
+        let end = self.poll(tpl, timeout, interval, true, POLL_PROGRESS, cancel)?;
+        Ok(match end {
+            PollEnd::Satisfied(Some(m)) => PollOutcome::Done(m),
+            PollEnd::Satisfied(None) | PollEnd::TimedOut(_) => PollOutcome::TimedOut,
+            PollEnd::Cancelled => PollOutcome::Cancelled,
+        })
+    }
+
     /// 轮询等待模板**消失**:在 `timeout` 内找不到即返回 `Ok(true)`,超时仍能找到
     /// 返回 `Ok(false)`(如等加载遮罩消失、等按钮置灰图标下屏)。
     ///
     /// 同 [`Finder::find_until`]:超大的 `timeout`(如 `Duration::MAX`)视为永不超时,
     /// `Duration::ZERO` 是只看一眼(仍会拍一次,还在 = `false`,不见了 = `true`);
     /// `interval` 传 [`Duration::ZERO`] 直接返回 [`Error::Capture`](与 `find_until` 同);
-    /// 同样**没有中途叫停的通道**,想能停就自己组循环;开 `tracing` 时同样是每 5 秒
-    /// 检查一次进度(`interval` 大于 5 秒时每轮一条)。
+    /// 同样**没有中途叫停的通道**,要能停就用 [`Finder::wait_gone_with`];开 `tracing`
+    /// 时同样是每 5 秒检查一次进度(`interval` 大于 5 秒时每轮一条)。
     pub fn wait_gone(
         &mut self,
         tpl: &Template,
         timeout: Duration,
         interval: Duration,
     ) -> Result<bool> {
-        let hit = self.poll(tpl, timeout, interval, false, POLL_PROGRESS)?;
+        let end = self.poll(tpl, timeout, interval, false, POLL_PROGRESS, || false)?;
+        let gone = match end {
+            PollEnd::Satisfied(m) | PollEnd::TimedOut(m) => m.is_none(),
+            PollEnd::Cancelled => unreachable!("wait_gone 的 cancel 恒 false"),
+        };
         px_trace!(
             op = "wait_gone",
-            result = if hit.is_none() { "gone" } else { "still_present" },
+            result = if gone { "gone" } else { "still_present" },
             timeout = ?timeout,
         );
-        Ok(hit.is_none())
+        Ok(gone)
+    }
+
+    /// [`Finder::wait_gone`] 的**可取消**版本:每轮搜索前问一次 `cancel`,返回 `true`
+    /// 就以 [`PollOutcome::Cancelled`] 收手。
+    ///
+    /// [`PollOutcome::Done`] 表示目标确已消失(带 `()`),[`PollOutcome::TimedOut`]
+    /// 表示到点仍能看到目标。其余语义(超长 timeout、`Duration::ZERO`、interval 非零)
+    /// 与 [`Finder::wait_gone`] 一致;取消检查节奏见 [`Finder::find_until_with`]。
+    pub fn wait_gone_with(
+        &mut self,
+        tpl: &Template,
+        timeout: Duration,
+        interval: Duration,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<PollOutcome<()>> {
+        let end = self.poll(tpl, timeout, interval, false, POLL_PROGRESS, cancel)?;
+        Ok(match end {
+            PollEnd::Satisfied(None) => PollOutcome::Done(()),
+            PollEnd::Satisfied(Some(_)) | PollEnd::TimedOut(_) => PollOutcome::TimedOut,
+            PollEnd::Cancelled => PollOutcome::Cancelled,
+        })
     }
 
     /// 轮询到"是否命中"符合 `want_hit` 为止:满足立即返回,`timeout` 到点返回最后一次结果。
+    /// `cancel` 在每轮搜索前被调用一次,返回 `true` 立即以 [`PollEnd::Cancelled`] 收手。
     ///
     /// 溢出**不当成错误也不截断成 0**,而是当成"不设截止点"——"我就一直等"是合法写法,
     /// 库不该用一个合法的 `Duration` 把调用方当场炸掉(`Instant + Duration` 溢出会 panic)。
-    ///
-    /// ★ 不设截止点就意味着这个循环可能永远转下去,而它**不检查任何外部取消条件**
-    ///   (库拿不到调用方的意图,这是 API 的边界不是实现没写完)。能做的只有让它
-    ///   "看得见还在转":每满 `progress_every` 打一条 trace(公开入口传的是
-    ///   [`POLL_PROGRESS`] = 5 秒)。要真能中断,调用方自己
-    ///   拿 [`Finder::find_on_screen`] 组循环,不要把长等待交给这里。
     ///
     /// `interval == Duration::ZERO` 在入口就被拒掉:曾经它是"圈间不额外睡",
     /// 配合不超时的 `timeout` 就是永不退出、100% 打满单核的自旋(合法的 `Duration`
@@ -304,7 +415,8 @@ impl Finder {
         interval: Duration,
         want_hit: bool,
         progress_every: Duration,
-    ) -> Result<Option<Match>> {
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<PollEnd> {
         if interval.is_zero() {
             return Err(Error::capture(
                 "poll interval must be non-zero; for max-rate polling loop find_on_screen yourself",
@@ -320,9 +432,13 @@ impl Finder {
         #[cfg(feature = "tracing")]
         let (mut tries, mut last_progress) = (0u64, started);
         loop {
+            // 每轮搜索之前问一次取消:即使第一轮也不搜就直接停(例如调用方进来前已决定退出)。
+            if cancel() {
+                return Ok(PollEnd::Cancelled);
+            }
             let m = self.find_on_screen(tpl)?;
             if m.is_some() == want_hit {
-                return Ok(m);
+                return Ok(PollEnd::Satisfied(m));
             }
             let now = Instant::now();
             #[cfg(feature = "tracing")]
@@ -341,7 +457,7 @@ impl Finder {
             }
             if let Some(deadline) = deadline {
                 if now >= deadline {
-                    return Ok(m);
+                    return Ok(PollEnd::TimedOut(m));
                 }
                 std::thread::sleep(interval.min(deadline - now));
             } else {
@@ -511,6 +627,9 @@ impl Finder {
                     // 会因 changed=false 命中旧缓存,拿上上帧的坐标回答当前画面。
                     self.cache_key = None;
                     self.cache_result = None;
+                    // 颜色缓存同理:帧换了,上次的色块坐标属于旧帧。
+                    self.color_cache_key = None;
+                    self.color_cache_result = None;
                 }
                 self.warn_if_region_offscreen((r.x as i32, r.y as i32));
                 return Ok((changed, (r.x as i32, r.y as i32)));
@@ -521,6 +640,8 @@ impl Finder {
             // 同上:缓存只在"帧确实没变"时可复用,而帧是否变化由后端回报。
             self.cache_key = None;
             self.cache_result = None;
+            self.color_cache_key = None;
+            self.color_cache_result = None;
         }
         self.warn_if_region_offscreen((0, 0));
         Ok((changed, (0, 0)))
@@ -598,6 +719,8 @@ impl Finder {
         self.region = region;
         self.cache_key = None;
         self.cache_result = None;
+        self.color_cache_key = None;
+        self.color_cache_result = None;
         // `diff_since_last` 的基线也要一起作废:它的布局判定只看尺寸与通道序,
         // **不含帧原点**。同尺寸平移 region 时(如 (0,0,24,24) → (100,100,24,24)),
         // 旧基线与新帧尺寸一致,逐像素比的就是两块**不同的屏幕区域** —— 明明整片
@@ -616,6 +739,21 @@ impl Finder {
     /// `dst` 却回报"画面未变"(`capture_dxgi::grab_into` 已经同时把这个回报修成"已变",
     /// 这里是兜同一类问题的第二道防线)。
     fn key_of(&self, tpl: &Template) -> u64 {
+        tpl.content_key() ^ self.layout_key()
+    }
+
+    /// 颜色搜索缓存键 = spec(rgb+tolerance) ^ min_area ^ 布局键(region + 帧几何)。
+    fn color_key_of(&self, spec: &ColorSpec, min_area: usize) -> u64 {
+        let c = (spec.rgb[0] as u64)
+            ^ (spec.rgb[1] as u64).rotate_left(8)
+            ^ (spec.rgb[2] as u64).rotate_left(16)
+            ^ (spec.tolerance as u64).rotate_left(24)
+            ^ (min_area as u64).rotate_left(32);
+        c ^ self.layout_key()
+    }
+
+    /// region 指纹 ^ 帧几何(尺寸 + 通道序),模板键与颜色键共用这一半。
+    fn layout_key(&self) -> u64 {
         let rk = match self.region {
             None => 0u64,
             Some(r) => {
@@ -631,7 +769,7 @@ impl Finder {
                 PixelFormat::Rgba8 => 1,
                 PixelFormat::Bgra8 => 2,
             };
-        tpl.content_key() ^ rk.rotate_left(32) ^ g.rotate_left(16)
+        rk.rotate_left(32) ^ g.rotate_left(16)
     }
 }
 
@@ -927,6 +1065,70 @@ mod tests {
         assert!(m.is_none(), "一直找不到应在超时后返回 None");
     }
 
+    /// cancel 在第 3 次被问时返回 true:应立刻收手,报 Cancelled,而不是继续等到
+    /// 命中/超时。同时钉住"每轮搜索前问一次"——命中序列里第 3 帧本会命中,但取消
+    /// 发生在那一轮搜索之前,优先级更高。
+    #[test]
+    fn find_until_with_cancel_stops_promptly() {
+        let mut f = finder_with(vec![false, false, true]);
+        let asks = Rc::new(Cell::new(0usize));
+        let asks2 = asks.clone();
+        let outcome = f
+            .find_until_with(
+                &target_tpl(),
+                Duration::from_secs(10),
+                Duration::from_millis(1),
+                || {
+                    asks2.set(asks2.get() + 1);
+                    asks2.get() >= 3
+                },
+            )
+            .expect("mock 不会出错");
+        assert_eq!(outcome, PollOutcome::Cancelled);
+        assert_eq!(asks.get(), 3, "取消应在第 3 次询问时生效");
+    }
+
+    /// 取消在命中之后才触发:应正常报 Done,取消不抢已经达成的命中。
+    #[test]
+    fn find_until_with_prefers_hit_over_late_cancel() {
+        let mut f = finder_with(vec![true]);
+        let outcome = f
+            .find_until_with(
+                &target_tpl(),
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+                || false,
+            )
+            .expect("mock 不会出错");
+        assert!(matches!(outcome, PollOutcome::Done(_)));
+    }
+
+    /// wait_gone_with:目标消失走 Done,取消走 Cancelled。
+    #[test]
+    fn wait_gone_with_done_and_cancel() {
+        let mut f = finder_with(vec![false]); // 第一帧就不见
+        let outcome = f
+            .wait_gone_with(
+                &target_tpl(),
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+                || false,
+            )
+            .expect("mock 不会出错");
+        assert_eq!(outcome, PollOutcome::Done(()));
+
+        let mut f2 = finder_with(vec![true]);
+        let outcome2 = f2
+            .wait_gone_with(
+                &target_tpl(),
+                Duration::from_secs(10),
+                Duration::from_millis(1),
+                || true, // 立刻取消
+            )
+            .expect("mock 不会出错");
+        assert_eq!(outcome2, PollOutcome::Cancelled);
+    }
+
     /// 文档承诺 `Duration::ZERO` 是"只看一眼"。数的是【截了几次屏】:一眼与三眼都
     /// 返回 None,不看次数就钉不住这条。间隔给的是 5 毫秒,循环多转一圈就会多一拍。
     #[test]
@@ -1000,6 +1202,7 @@ mod tests {
                 Duration::from_millis(1),
                 true,
                 Duration::from_millis(2),
+                || false, // 这条测的是进度日志,不取消
             )
             .expect("mock 不会出错");
         });
@@ -1532,6 +1735,40 @@ mod tests {
         assert!(
             f.find_on_screen(&target_tpl()).unwrap().is_none(),
             "其他入口更新帧后,find_on_screen 不得复用过期命中"
+        );
+    }
+
+    /// 颜色搜索缓存:画面未变时复用上次色块(通过直接改写缓存帧来验证"确实跳过了重扫"),
+    /// spec 变化则键不同、必须重扫。
+    #[test]
+    fn find_color_cache_reuses_when_unchanged() {
+        let dirty = Rc::new(Cell::new(true));
+        let cap = DirtyCap {
+            present: Rc::new(Cell::new(true)),
+            dirty: dirty.clone(),
+        };
+        let mut f = Finder::new(Box::new(cap), Box::new(RgbMatcher::new(0)));
+        let spec = ColorSpec::new(255, 0, 0, 8);
+
+        let first = f.find_color_on_screen(&spec, 1).unwrap();
+        assert_eq!(first.len(), 1, "(10,10) 的 8x8 红块应命中");
+
+        // 抹掉缓存帧里的红块,但后端仍报"未变"(dirty=false 不改 dst)。
+        // 若缓存生效,第二次应复用旧结果,而不是重扫被改写的帧。
+        for p in f.frame.pixels.as_chunks_mut::<4>().0 {
+            p[0] = 0;
+            p[1] = 0;
+            p[2] = 0;
+            p[3] = 255;
+        }
+        let second = f.find_color_on_screen(&spec, 1).unwrap();
+        assert_eq!(second, first, "画面未变时应复用缓存,不重扫被改写的帧");
+
+        // 换 spec:键不同 → 重扫,此刻帧已抹黑,绿块找不到。
+        let green = ColorSpec::new(0, 255, 0, 8);
+        assert!(
+            f.find_color_on_screen(&green, 1).unwrap().is_empty(),
+            "spec 变化必须重扫,不能复用旧颜色结果"
         );
     }
 

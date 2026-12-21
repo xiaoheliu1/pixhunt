@@ -162,6 +162,15 @@ impl DxgiInner {
     /// (`false` 表示画面逐像素未变,`dst` 保留上一帧内容)。
     fn grab_into(&mut self, dst: &mut Frame) -> Result<bool> {
         unsafe {
+            // 四段耗时埋点:只用 px_timer!/px_trace!,关 feature 时连时间戳都不取。
+            // 用途:判断"脏矩形只省行拷贝"值不值得做——看 rows_us 在 total_us 里占比。
+            // 下划线前缀与 finder.rs 的 _t0 同款:关 feature 时这些变量只被 px_trace!
+            // 引用(宏展开为空),前缀保证不触发 unused 警告。
+            let _t_enter = px_timer!();
+            // Map / 行拷贝这两段只在收到新帧(need)时发生,故提到外层;未发生时保持
+            // None,对应耗时记为 0。
+            let mut _t_mapped = None;
+            let mut _t_rows = None;
             let mut res: Option<IDXGIResource> = None;
             let mut fi = std::mem::zeroed::<DXGI_OUTDUPL_FRAME_INFO>();
             // acquire 成功就等于占用了一帧,**必须** ReleaseFrame,哪怕这一帧没带
@@ -211,6 +220,7 @@ impl DxgiInner {
                         }
                     }
                 };
+            let _t_acquired = px_timer!();
             if acquired {
                 if let Some(r) = res.take() {
                     if let Ok(tex) = r.cast::<ID3D11Texture2D>() {
@@ -221,6 +231,7 @@ impl DxgiInner {
                 }
                 let _ = self.duplication.ReleaseFrame();
             }
+            let _t_copied = px_timer!();
 
             // 只有收到新帧,或还没抓过任何帧时,才回拷(否则 dst 已是最新)。
             let need = fresh || !self.have_frame;
@@ -239,6 +250,7 @@ impl DxgiInner {
                 self.context
                     .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|e| Error::capture_from("dxgi staging Map failed", e))?;
+                _t_mapped = px_timer!();
                 let pitch = mapped.RowPitch as usize;
                 // 行距必须 >= 一行有效字节(RowPitch 是 u32,0 也在这里被拒);
                 // 再确认 pitch*h 不溢出,保证下面每一行的偏移都可表示。
@@ -258,6 +270,7 @@ impl DxgiInner {
                 for y in 0..self.h {
                     std::ptr::copy_nonoverlapping(src.add(y * pitch), dst_ptr.add(y * row), row);
                 }
+                _t_rows = px_timer!();
                 self.context.Unmap(&self.staging, 0);
                 self.have_frame = true;
                 wrote = true;
@@ -266,6 +279,35 @@ impl DxgiInner {
             // `fresh` 是 false 但我们仍然把新分辨率的 staging(可能全黑)写进了 `dst`。
             // 上层按"未变"走缓存的话,会拿到上一个分辨率下算出的命中坐标去点鼠标。
             // 首帧同理(没有"上次"可比,说"变了"最保守)。
+            // 四段耗时:acq=等新帧(受刷新率限,超时上限 ACQUIRE_TIMEOUT_MS)、
+            // copy=CopyResource+ReleaseFrame、map=Map 的 GPU 同步、rows=行拷贝。
+            // 脏矩形只可能省 rows 一段;先看 rows 在 total 里占多少再决定值不值得做。
+            px_trace!(
+                op = "dxgi_stages",
+                fresh = fresh,
+                need = need,
+                acq_us = _t_acquired
+                    .zip(_t_enter)
+                    .map(|(b, a)| b.duration_since(a).as_micros() as u64)
+                    .unwrap_or(0),
+                copy_us = _t_copied
+                    .zip(_t_acquired)
+                    .map(|(b, a)| b.duration_since(a).as_micros() as u64)
+                    .unwrap_or(0),
+                map_us = _t_mapped
+                    .zip(_t_copied)
+                    .map(|(b, a)| b.duration_since(a).as_micros() as u64)
+                    .unwrap_or(0),
+                rows_us = _t_rows
+                    .zip(_t_mapped)
+                    .map(|(b, a)| b.duration_since(a).as_micros() as u64)
+                    .unwrap_or(0),
+                total_us = _t_rows
+                    .or(_t_copied)
+                    .zip(_t_enter)
+                    .map(|(b, a)| b.duration_since(a).as_micros() as u64)
+                    .unwrap_or(0),
+            );
             Ok(fresh || wrote)
         }
     }

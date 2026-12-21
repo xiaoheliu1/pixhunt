@@ -54,7 +54,9 @@ pixhunt 做的事只有一件:
 | 屏幕上有好几个一样的图标,全找出来 | `Finder::find_all_on_screen` | 8.1 |
 | 一次截图同时找 5 个不同的图 | `Finder::find_many_on_screen` | 8.1 |
 | 等一个按钮出现(等多久由你写,没有上限) | `Finder::find_until` | 8.1 |
+| 等按钮出现,但能随时叫停 | `Finder::find_until_with`(传 cancel 闭包) | 8.1 |
 | 等一个加载遮罩消失 | `Finder::wait_gone` | 8.1 |
+| 等遮罩消失,但能随时叫停 | `Finder::wait_gone_with` | 8.1 |
 | 找"红色像素连成的一坨"(血条、状态灯),没有图怎么办 | `Finder::find_color_on_screen` | 8.8 |
 | 只截某个窗口(被别的东西挡住也能截) | `WindowCapture` | 8.5 |
 | 图像被稍微调亮了一点也能找到 | `MatchKind::Rgb { tolerance }` | 8.2 |
@@ -389,6 +391,7 @@ Rust 的 `feature` 就是**编译时的可选开关**。库里写了很多代码
 | `capture-gdi` | `GdiCapture`、`CaptureKind::Gdi`、`CaptureKind::Auto` | 仅 Windows |
 | `capture-dxgi` | `DxgiCapture`、`CaptureKind::Dxgi`、`CaptureKind::Auto` | 仅 Windows |
 | `capture-window` | `WindowCapture`、`WindowHandle`、`CaptureKind::Window(..)`、`CaptureKind::WindowByTitle(..)` | 仅 Windows |
+| `capture-windows` | 元 feature:一次开齐上面三个 Windows 后端(便捷写法) | 仅 Windows |
 | `match-corr` | `CorrMatcher`、`CorrConfig`、`MatchKind::Corr` / `CorrWith(..)` | 全平台(需 Rust **1.89**) |
 | `parallel` | `RgbMatcher` 按行并行、ZNCC 分层并行(结果完全一致) | 全平台 |
 | `tracing` | 库内部输出 trace 级诊断(截图耗时、缓存跳过、命中与否) | 全平台 |
@@ -480,7 +483,9 @@ sudo apt-get install -y --no-install-recommends \
 | 全屏找出所有(不重叠) | `finder.find_all_on_screen(&tpl, max)?` | `Result<Vec<Match>>` |
 | 一次截图找多个不同模板 | `finder.find_many_on_screen(&[&a, &b])?` | `Result<Vec<Option<Match>>>` |
 | 等它出现 | `finder.find_until(&tpl, timeout, interval)?` | `Result<Option<Match>>` |
+| 等它出现(可取消) | `finder.find_until_with(&tpl, timeout, interval, \|\| stop)?` | `Result<PollOutcome<Match>>` |
 | 等它消失 | `finder.wait_gone(&tpl, timeout, interval)?` | `Result<bool>` |
+| 等它消失(可取消) | `finder.wait_gone_with(&tpl, timeout, interval, \|\| stop)?` | `Result<PollOutcome<()>>` |
 | 按颜色找色块 | `finder.find_color_on_screen(&spec, min_area)?` | `Result<Vec<ColorBlob>>` |
 | 不截图,在已有帧里找 | `finder.find_in_frame(&frame, &tpl)` | `Option<Match>` |
 | 找到后直接拿中心坐标(免手动加半尺寸) | `finder.find_center_on_screen(&tpl)?` | `Result<Option<Match>>` |
@@ -493,6 +498,7 @@ sudo apt-get install -y --no-install-recommends \
 | 问后端叫什么名字 | `capture.backend()` | `&'static str` |
 | 只用匹配器在帧里找 | `matcher.find(..)` / `find_in(..)` / `find_all(..)` | 同上 |
 | 读模板文件 | `Template::load("a.png")?` | `Result<Template>` |
+| 从内存字节读模板(`include_bytes!`) | `Template::load_from_memory(bytes)?` | `Result<Template>` |
 | 内存里造模板 | `Template::from_rgb(rgb, w, h)` | `Template` |
 | 裁一小块帧 | `frame.crop(rect)` | `Frame` |
 | 帧转灰度 | `frame.to_gray()` / `frame.to_gray_into(&mut buf)` | `Vec<u8>` / `()` |
@@ -571,8 +577,8 @@ match hits.len() {
 反过来,如果模板是从大片纯色里裁的、屏幕上**到处**都匹配,那攒够 2 个只需扫到第 2 行,
 守卫比上面还便宜两三个数量级(纯色帧 + 8x8 模板实测 ~1µs、+ 240x80 模板 ~0.11~0.15ms,见 10.1)。
 
-⚠️ 唯一要当心的是 `MatchKind::Corr`:`CorrMatcher` 没有覆写 `find_all`(见 8.1.4),
-用它时这个守卫**恒判"唯一"**。
+本轮起 `MatchKind::Corr` 也覆写了 `find_all`(见 8.1.4),这个守卫在它下面不再恒判"唯一";
+但 ZNCC 的 topk 结果受 `min_score` 与 NMS 影响,判唯一前仍建议看一眼分数。
 
 ⚠️ 每次调用都会**真的截一屏**。在循环里连刷要用 `find_until`(它有缓存优化)。
 
@@ -590,9 +596,9 @@ match hits.len() {
 区域反复轮询"这条路径里缓存**一次都没生效过**(实测:静态画面连查 3 次搜 3 次,现在搜
 1 次)。
 
-受影响的只有支持区域直抓的后端:目前只有 `XCapCapture`(`CaptureKind::Monitor`,以及
-`Auto` 回退到它时),且要求该显示器原点在 (0,0)(见 12.5)。`Gdi`/`Dxgi`/`Window` 设了
-`region` 仍然走"抓全屏"路径,`changed` 由后端自己报,`Dxgi` 的静态帧跳过一直是好的。
+受影响的只有支持区域直抓的后端:`XCapCapture`(`CaptureKind::Monitor`,要求显示器原点
+在 (0,0),见 12.5)与本轮新增的 `GdiCapture`(要求主屏原点 (0,0))。`Dxgi` / `Window`
+设了 `region` 仍走"抓全屏"路径,`changed` 由后端自己报,`Dxgi` 的静态帧跳过一直是好的。
 
 #### 8.1.4 `find_all_on_screen(&mut self, tpl: &Template, max: usize) -> Result<Vec<Match>>`
 
@@ -611,9 +617,9 @@ match hits.len() {
   `parallel` ~9.8ms,这种画面并行帮不上忙,因为抑制必须严格按 `(y,x)` 顺序做)。给个真实
   上限能提前停止扫描:同场景 `max = 20` 实测 ~6µs,`max = 1` ~0.7µs。
   命中数量本身还是由屏幕有多平坦决定——真正的解法是别从纯色区裁模板(见 8.6.1)。
-- ⚠️ **用 `CorrMatcher` 时它只返回 1 个**。原因:`find_all` 在 `Matcher` trait 里有个基于
-  裁剪的默认实现,只转发单个 `find`;`RgbMatcher` 覆写了它,`CorrMatcher` 没有(见 8.6.1)。
-  要"多目标 + 抗光照"目前得自己移动 `region` 分次找。
+- 本轮起 `CorrMatcher` 也覆写了 `find_all`:借 corrmatch 的 `match_image_topk` 取多个候选,
+  再按模板尺寸做非重叠抑制、按 `(y,x)` 升序返回,受 `min_score` 门槛约束。带掩码的模板
+  在它下面会明确报错(`try_find_all`)或返回空(trait 入口),见 8.7。
 
 ```rust
 let all = finder.find_all_on_screen(&tpl, 0)?;
@@ -685,6 +691,31 @@ let gone = finder.wait_gone(&loading_mask, Duration::from_secs(30), Duration::fr
 if !gone { println!("30 秒了还在转,可能卡住了"); }
 ```
 
+#### 8.1.7b 可取消轮询:`find_until_with` / `wait_gone_with`(本轮新增)
+
+`find_until` / `wait_gone` 一旦进去就没有中途叫停的通道。这两个版本多收一个
+`cancel: impl FnMut() -> bool`,**每轮搜索前问一次**,返回 `true` 就以
+`PollOutcome::Cancelled` 收手,不再截图/找图。
+
+```rust
+use pixhunt::{Finder, PollOutcome};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+let stop = AtomicBool::new(false);
+match finder.find_until_with(&tpl, Duration::from_secs(30), Duration::from_millis(80),
+                             || stop.load(Ordering::Relaxed))? {
+    PollOutcome::Done(m)   => println!("命中 ({}, {})", m.x, m.y),
+    PollOutcome::TimedOut  => println!("超时未出现"),
+    PollOutcome::Cancelled => println!("用户叫停"),
+}
+// wait_gone_with 同形状,返回 PollOutcome<()>:Done(()) = 目标已消失。
+```
+
+- `PollOutcome<T>` 是公开 enum(`Done(T)` / `TimedOut` / `Cancelled`),已 re-export 到 crate 根。
+- 取消延迟 ≈ 一个 `interval`(正在睡的那段会睡完);想更灵敏就调小 interval。
+- 回调每轮都会被调用,别在里面做耗时操作。
+- 其余语义(超长 timeout、`Duration::ZERO`、`interval == ZERO` 报错)与不可取消版本一致。
+
 #### 8.1.8 `find_color_on_screen(&mut self, spec: &ColorSpec, min_area: usize) -> Result<Vec<ColorBlob>>`
 
 **不需要模板图**,按颜色范围找画面上的连通色块(血条、状态灯、高亮框)。详见 8.8。
@@ -692,6 +723,9 @@ if !gone { println!("30 秒了还在转,可能卡住了"); }
 - `spec`:目标颜色 + 每通道容差。
 - `min_area`:过滤碎点,匹配像素数小于它的色块被丢掉。想滤掉抗锯齿边缘毛刺,给 8~30。
 - 返回按 `(bounds.y, bounds.x)` 升序;设了 `region` 时坐标也已换算成屏幕绝对坐标。
+- 本轮新增缓存:画面未变、且 `spec`(rgb+tolerance)/ `min_area` / region / 帧几何都与
+  上次相同,直接复用上次结果、跳过整屏色块扫描。轮询状态灯 / 血条时省掉重复扫描;
+  `set_region`、换 spec、换后端、画面变化都会作废缓存。
 
 #### 8.1.9 `find_in_frame(&self, frame: &Frame, tpl: &Template) -> Option<Match>`
 
@@ -852,6 +886,9 @@ pub enum MatchKind {
   `Rgb` 比较时跳过它们,而 `Corr` 走的是整块灰度相关、拿不到掩码接口。透明区转灰度后
   通常是**黑色**,于是那块黑被当成目标内容一起打分 —— 同一张 PNG,`Rgb` 能命中、`Corr`
   可能命不中。带透明区的模板请配 `Rgb`(详见 8.4.3)。
+  本轮起这事**不再静默**:直接调 `CorrMatcher::try_find` / `try_find_all` 会拿到明确的
+  `Err`(说明掩码不被支持);trait 的 `find` / `find_all` 则退化为未命中/空并打一条 warn,
+  绝不会在 release 下给出一个错误坐标让你照着点。
 
 #### 8.2.4 默认值(不用猜)
 
@@ -968,7 +1005,17 @@ let tpl = Template::load("D:/pic/button.png")?;
 let tpl2 = Template::load(std::path::PathBuf::from("button.png"))?;
 ```
 
-一次性的构造成本:`load` / `from_rgb` / `from_rgba` 顺手把预筛锚点算好(见 8.6.2),
+#### 8.4.2b `Template::load_from_memory(bytes: impl AsRef<[u8]>) -> Result<Self>`(本轮新增)
+
+与 `load` 语义**完全一致**(格式识别、alpha→掩码、尺寸/字节预算都共用同一套解码核心),
+只是输入是内存字节。给 `include_bytes!` 把模板编进二进制的场景用 —— 省掉运行期读文件。
+
+```rust
+let bytes = include_bytes!("assets/button.png");
+let tpl = Template::load_from_memory(bytes)?;
+```
+
+一次性的构造成本:`load` / `load_from_memory` / `from_rgb` / `from_rgba` 顺手把预筛锚点算好(见 8.6.2),
 代价与模板面积成正比。常规尺寸的图标是微秒量级;上限那张 4000 万像素的模板也只做
 一次,而且候选池会等间隔子采样到 25 万个点以内,不会变成几百毫秒。
 **反复找同一张图不需要再付这笔钱** —— 自己缓存 `Template`(或 `Arc<Template>`),
@@ -1061,7 +1108,8 @@ pub trait Capture {
 - 目前四个后端里**只有 `DxgiCapture` 可能返回 `false`**;`XCapCapture`(用默认实现,恒 `true`)、
   `GdiCapture`、`WindowCapture` 都保守地返回 `true`——注释里写得很清楚:"无从判断是否变化"。
 
-`grab_region` 目前**只有 `XCapCapture` 覆写**了它,而且有条件(见 8.5.2)。
+`grab_region` 目前有**两个后端覆写**了它,都有条件(见 8.5.2 / 8.5.3):`XCapCapture`
+(显示器原点为 (0,0))与本轮新增的 `GdiCapture`(主屏原点 (0,0))。其余后端回退全屏裁剪。
 
 #### 8.5.2 `XCapCapture`(默认后端,跨平台)
 
@@ -1106,7 +1154,7 @@ if let Some(sub) = cap.grab_region((100, 100, 400, 300).into())? {
 
 ```rust
 impl GdiCapture { pub fn new_primary() -> Result<Self> }    // v0.11 起;此前返回 Self(永不失败)
-// impl Capture:grab / grab_into / backend -> "gdi"
+// impl Capture:grab / grab_into / grab_region / backend -> "gdi"
 ```
 
 - 用 `CreateDC("DISPLAY")` + `BitBlt` + `GetDIBits`,输出 **BGRA**。v0.11 起不再用
@@ -1122,6 +1170,10 @@ impl GdiCapture { pub fn new_primary() -> Result<Self> }    // v0.11 起;此前�
 - `BitBlt` / `GetDIBits` 失败时返回 `Err`(v0.8 起;更早的版本这里是 `assert!`,会直接
   panic,现已与 `Dxgi` / `Window` 后端统一成错误返回)。详见 11.5。
 - `grab_into` 恒返回 `true`,所以 GDI 后端**享受不到**静态画面跳过。
+- 本轮起实现了 `grab_region`:主屏原点 (0,0) 时,`BitBlt` 直接带源坐标 `(x,y)` 只搬
+  w×h 到一块复用的小位图(尺寸随区域变化才重建),小区域找图省一次整屏拷贝。区域为空
+  或越界返回 `Ok(None)` → 上层回退全屏裁剪。多屏且主屏不在虚拟桌面 (0,0) 时坐标需调用方
+  自行换算(与原点的 xcap 同口径)。
 
 #### 8.5.4 `DxgiCapture` 〔f:capture-dxgi〕(仅 Windows,最快)
 
@@ -1135,6 +1187,12 @@ impl DxgiCapture { pub fn new_primary() -> Option<Self> }   // None = 桌面复�
   常见原因是远程桌面(RDP)、锁屏、无 GPU、显卡不支持复制。用 `CaptureKind::Dxgi` 时它会变成
   一个明确的 `Err`。
 - 另有限制:桌面复制**每秒最多一帧**,轮询频率再高也不会更快(多余轮次得到 `false`)。
+- **四段耗时埋点**〔feature `tracing`〕:开 `tracing` 后 `grab_into` 每帧发一条
+  `target="pixhunt"`、`op="dxgi_stages"` 的 trace,字段 `acq_us`(等新帧,受刷新率/超时限)、
+  `copy_us`(CopyResource+ReleaseFrame)、`map_us`(Map 的 GPU 同步)、`rows_us`(行拷贝)、
+  `total_us`,另带 `fresh` / `need`。用来判断"脏矩形只省行拷贝"值不值得做:看 `rows_us`
+  在 `total_us` 里的占比,占比很小就没必要引入脏矩形复杂度。未发生新帧时 `map_us` /
+  `rows_us` 记 0。埋点在 `tracing` 关闭时展开为空、连时间戳都不取(零开销)。
 - 复制对象会**失效**:改分辨率、锁屏 / 休眠唤醒、显卡设备重置都会让它报错。v0.8 起库会
   自己重建一份并立刻重取,不需要你重建 `Finder`(更早的版本会把这种报错当成"画面没变",
   于是之后每次抓到的都是失效前的旧画面,永远不变)。代价是刚重建完、系统还没推新帧时,
@@ -1234,9 +1292,10 @@ pub trait Matcher {
 
 - `find_in` 默认会 **裁剪并拷贝一份子帧**。在没有区域限制时拷一整帧(1080p 约 8MB)纯属浪费。
   `Finder` 内部已经做了规避:能走 `find` 就走 `find`,只有"全屏帧 + 设了 region"才用 `find_in`。
-- `find_all` 默认**只返回 1 个结果**。所以凡是没覆写 `find_all` 的匹配器(现在就是 `CorrMatcher`),
-  `find_all_on_screen` 只会给你一个命中 —— 连带后果是 8.1.3 那个"数到 2 判唯一"的守卫在它
-  下面**恒判唯一**,别拿它当证据。
+- `find_all` 默认**只返回 1 个结果**(trait 的默认实现)。本轮起内置的 `RgbMatcher` 与
+  `CorrMatcher` **都已覆写**它,所以内置匹配器下 `find_all_on_screen` 不再恒判"唯一";
+  自己实现 `Matcher` 且没覆写 `find_all` 的,仍会只拿到 1 个、8.1.3 的"数到 2 判唯一"
+  守卫在它下面恒判"唯一",别拿它当证据。
 
 #### 8.6.2 `RgbMatcher`
 
@@ -1286,9 +1345,13 @@ impl CorrMatcher {
     pub fn new() -> Self;                        // 默认配置
     pub fn with_config(cfg: CorrConfig) -> Self; // 自定义
     pub fn config(&self) -> &CorrConfig;         // 读回当前生效的参数
+    // 本轮新增:带明确错误的入口(带掩码模板 → Err,而不是静默算错)
+    pub fn try_find(&self, frame: &Frame, tpl: &Template) -> Result<Option<Match>>;
+    pub fn try_find_all(&self, frame: &Frame, tpl: &Template, region: Rect, max: usize)
+        -> Result<Vec<Match>>;
 }
 impl Default for CorrMatcher;                    // 等价于 new()
-// impl Matcher:只实现了 find —— find_in / find_all 走默认实现
+// impl Matcher:find / find_all 都已实现(find_in 走默认裁剪)
 ```
 
 原理:把帧与模板各转一次**灰度**,交给 `corrmatch` 做 **ZNCC(归一化互相关)+ 图像金字塔**
@@ -1348,11 +1411,12 @@ impl Default for CorrConfig;
    这不是摆设:强行 true 会让 corrmatch 的 `validate()` 报 `ParallelUnavailable`,
    结果是**静默找不到**。
 
-#### 8.7.2 `CorrMatcher` 的三条限制
+#### 8.7.2 `CorrMatcher` 的限制
 
 - **怕零方差模板**:纯色模板在 ZNCC 下没有意义,匹配不到属预期(和 `Rgb` 的退化不同,这里是"根本不会命中")。
-- **`find_all` 只给一个结果**(没覆写默认实现)。
-- 延迟约为 `Rgb` 的 4~5 倍(1080p 串行 ~13.7ms / 并行 ~6.6ms)。
+- **不认掩码**:带掩码模板请用 `RgbMatcher`,或用 `try_find` / `try_find_all` 拿到明确错误(见 8.2.3)。
+- 延迟约为 `Rgb` 的 4~5 倍(1080p 串行 ~13.7ms / 并行 ~6.6ms)。本轮起的 `find_all` 走
+  topk,结果受 `min_score` 门槛与 NMS 影响,别把它当"精确数出所有命中"用。
 
 ### 8.8 颜色搜索:`ColorSpec`、`ColorBlob`、`find_blobs`、`FindColor`
 
@@ -2028,10 +2092,10 @@ cargo doc --no-deps --open
    (加大只会让更多地方匹配)。
 3. 还不行就**重裁模板**:选带边缘、多种颜色、有文字的一小块(20~60px 见方),别裁纯色底。
 4. 需要"最像的那个"而不是"最上最左的那个"时,`Rgb` 帮不了你 —— 它的 `score` 恒为 `1.0`;
-   换 `MatchKind::Corr` 才有真正的相似度(见 8.2.3),但它一次只给一个命中。
+   换 `MatchKind::Corr` 才有真正的相似度(见 8.2.3)。
 
-⚠️ 用 `Corr` 时 `find_all` 只会返回 1 个(`CorrMatcher` 没覆写它,见 8.1.4),所以上面
-第 1 步的守卫在 `Corr` 下**恒判"唯一"**,别拿它当证据。
+本轮起 `CorrMatcher` 已覆写 `find_all`(见 8.1.4),上面第 1 步的"数到 2 判唯一"守卫在
+它下面不再是恒判;但评分/NMS 口径与 `Rgb` 不同,判唯一前仍建议看分数。
 
 ---
 
@@ -2040,10 +2104,11 @@ cargo doc --no-deps --open
 ### 12.1 crate 根直接可用(`use pixhunt::X;`)
 
 ```
-Finder, CaptureKind, MatchKind                 —— finder.rs
+Finder, CaptureKind, MatchKind, PollOutcome<T>  —— finder.rs
 Finder(方法):builder, new, find_on_screen, find_center_on_screen, find_all_on_screen,
               find_many_on_screen, find_color_on_screen, find_in_frame, find_until,
-              wait_gone, diff_since_last, set_region, region
+              find_until_with, wait_gone, wait_gone_with, diff_since_last, set_region, region
+PollOutcome<T>:Done(T), TimedOut, Cancelled
 FinderBuilder(方法,经 Finder::builder() 得到):capture, matcher, region, build
 
 Frame, Rect, PixelFormat                        —— frame.rs
@@ -2053,7 +2118,8 @@ Rect:x/y/width/height(usize);Rect::new;(usize,usize,usize,usize) → Rect
 PixelFormat:Rgba8, Bgra8
 
 Template                                        —— template.rs
-Template:字段 rgb/width/height/mask;load, from_rgb, from_rgba, with_mask, content_key, to_gray
+Template:字段 rgb/width/height/mask;load, load_from_memory, from_rgb, from_rgba, with_mask,
+         content_key, to_gray
 
 Match, Matcher, RgbMatcher                      —— matcher.rs
 Match:字段 x(i32)/y(i32)/score(f32);center(&tpl) → (i32, i32)
@@ -2089,6 +2155,7 @@ Result<T> = std::result::Result<T, Error>
                   CaptureKind::WindowByTitle(String)
 〔gdi 或 dxgi〕   CaptureKind::Auto
 〔match-corr〕    CorrMatcher::new() / with_config(CorrConfig) / config() / Default
+                  CorrMatcher::try_find / try_find_all(带明确错误;带掩码模板 → Err)
                   CorrConfig{max_image_levels, beam_width, roi_radius, min_score, parallel}
                   MatchKind::Corr / MatchKind::CorrWith(CorrConfig)
 〔tracing〕       库内部发出 target="pixhunt" 的 trace 诊断事件 + 一条 region 越界的 warn

@@ -3,7 +3,7 @@
 //! 更把像素直接 `GetDIBits` 写进调用方缓冲,连内部中转 buffer 都省了。
 
 use crate::capture::Capture;
-use crate::frame::Frame;
+use crate::frame::{Frame, Rect};
 use crate::{Error, Result};
 
 use std::ffi::c_void;
@@ -14,6 +14,98 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HGDIOBJ, HORZRES, SRCCOPY, VERTRES,
 };
 
+/// 区域直抓专用的一套 DC/位图,尺寸就是目标区域大小。首次区域抓取时建,区域尺寸
+/// 变化时重建,其余帧复用 —— 轮询固定区域时零资源创建成本。
+struct RegionCap {
+    hdc_mem: HDC,
+    hbmp: HBITMAP,
+    old: HGDIOBJ,
+    w: usize,
+    h: usize,
+    bmi: BITMAPINFO,
+}
+
+impl RegionCap {
+    /// 保证位图尺寸是 `w×h`;尺寸不变时是 no-op。失败时**不改任何字段**,沿用旧对象。
+    fn ensure(&mut self, screen_dc: HDC, w: usize, h: usize) -> Result<()> {
+        if w == self.w && h == self.h {
+            return Ok(());
+        }
+        let (Ok(bw), Ok(bh)) = (i32::try_from(w), i32::try_from(h)) else {
+            return Err(Error::capture("region dimensions exceed i32 (GDI limit)"));
+        };
+        unsafe {
+            let hbmp = CreateCompatibleBitmap(screen_dc, bw, bh);
+            if hbmp.is_invalid() {
+                return Err(Error::capture("CreateCompatibleBitmap (region) failed"));
+            }
+            let prev = SelectObject(self.hdc_mem, hbmp);
+            if prev.is_invalid() {
+                let _ = DeleteObject(hbmp);
+                return Err(Error::capture("SelectObject (region) failed"));
+            }
+            // 能换入才删旧位图(此刻它已不属于任何 DC)。
+            let _ = DeleteObject(self.hbmp);
+            self.hbmp = hbmp;
+            self.old = prev;
+            self.bmi = make_bmi(bw, bh);
+            self.w = w;
+            self.h = h;
+        }
+        Ok(())
+    }
+
+    fn new(screen_dc: HDC) -> Result<Self> {
+        unsafe {
+            let hdc_mem = CreateCompatibleDC(screen_dc);
+            if hdc_mem.is_invalid() {
+                return Err(Error::capture("CreateCompatibleDC (region) failed"));
+            }
+            // 先用 1×1 占位;ensure 会立刻换成真实区域尺寸。
+            let hbmp = CreateCompatibleBitmap(screen_dc, 1, 1);
+            if hbmp.is_invalid() {
+                let _ = DeleteDC(hdc_mem);
+                return Err(Error::capture("CreateCompatibleBitmap (region) failed"));
+            }
+            let old = SelectObject(hdc_mem, hbmp);
+            if old.is_invalid() {
+                let _ = DeleteObject(hbmp);
+                let _ = DeleteDC(hdc_mem);
+                return Err(Error::capture("SelectObject (region) failed"));
+            }
+            Ok(RegionCap {
+                hdc_mem,
+                hbmp,
+                old,
+                w: 0,
+                h: 0,
+                bmi: make_bmi(1, 1),
+            })
+        }
+    }
+}
+
+impl Drop for RegionCap {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc_mem, self.old);
+            let _ = DeleteObject(self.hbmp);
+            let _ = DeleteDC(self.hdc_mem);
+        }
+    }
+}
+
+fn make_bmi(w: i32, h: i32) -> BITMAPINFO {
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // 负 = 自顶向下,免翻转
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = 0; // BI_RGB
+    bmi
+}
+
 /// 复用型 GDI 抓屏器(内部对象只建一次)。
 struct FastCap {
     hdc_screen: HDC,
@@ -23,6 +115,8 @@ struct FastCap {
     w: usize,
     h: usize,
     bmi: BITMAPINFO,
+    /// 区域直抓用的另一套小位图,首次区域抓取时懒建。
+    region: Option<RegionCap>,
 }
 
 impl FastCap {
@@ -72,13 +166,7 @@ impl FastCap {
                 return Err(Error::capture("SelectObject failed"));
             }
 
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = bw;
-            bmi.bmiHeader.biHeight = -bh; // 负 = 自顶向下,免去翻转;bh>0 故不会溢出
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = 0; // BI_RGB
+            let bmi = make_bmi(bw, bh);
 
             Ok(Self {
                 hdc_screen,
@@ -88,6 +176,7 @@ impl FastCap {
                 w,
                 h,
                 bmi,
+                region: None,
             })
         }
     }
@@ -178,6 +267,65 @@ impl FastCap {
         }
         Ok(())
     }
+
+    /// 只抓 `rect`(屏幕绝对坐标)这一块,返回 `(w, h, pixels)`。区域越界或为空时
+    /// 返回 `Ok(None)`,由上层回退"全屏抓取再裁剪"。
+    ///
+    /// 坐标口径:本后端绑主显示器(`CreateDCW("DISPLAY")`),其 DC 原点
+    /// 就是主屏左上角。单屏时它就是屏幕绝对原点;多屏且主屏不在虚拟桌面 (0,0) 时,
+    /// 这里的"屏幕绝对坐标"需由调用方按主屏偏移换算 —— 与 xcap 区域直抓只在原点为
+    /// (0,0) 时生效是同一类约束,越界一律回退,不会给出错位画面。
+    fn grab_region_pixels(&mut self, rect: Rect) -> Result<Option<(usize, usize, Vec<u8>)>> {
+        let (x, y) = (rect.x, rect.y);
+        let (rw, rh) = (rect.width, rect.height);
+        if rw == 0 || rh == 0 {
+            return Ok(None);
+        }
+        let (sw, sh) = (self.w, self.h);
+        if x.checked_add(rw).is_none_or(|s| s > sw) || y.checked_add(rh).is_none_or(|s| s > sh) {
+            return Ok(None);
+        }
+        let (Ok(x), Ok(y), Ok(bw), Ok(bh)) = (
+            i32::try_from(x),
+            i32::try_from(y),
+            i32::try_from(rw),
+            i32::try_from(rh),
+        ) else {
+            return Ok(None);
+        };
+        let bytes = rw
+            .checked_mul(rh)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::capture("region frame byte size overflow"))?;
+        let rows = u32::try_from(rh)
+            .map_err(|_| Error::capture("region height exceeds u32 (GetDIBits limit)"))?;
+
+        if self.region.is_none() {
+            self.region = Some(RegionCap::new(self.hdc_screen)?);
+        }
+        let region = self.region.as_mut().expect("just initialized");
+        region.ensure(self.hdc_screen, rw, rh)?;
+        let mut pixels = vec![0u8; bytes];
+        unsafe {
+            // 源坐标 (x,y) 直接给 BitBlt,只搬 w×h 到小位图的 (0,0)。
+            if BitBlt(region.hdc_mem, 0, 0, bw, bh, self.hdc_screen, x, y, SRCCOPY).is_err() {
+                return Err(Error::capture("BitBlt (region) failed"));
+            }
+            let ret = GetDIBits(
+                region.hdc_mem,
+                region.hbmp,
+                0,
+                rows,
+                Some(pixels.as_mut_ptr() as *mut c_void),
+                &mut region.bmi,
+                DIB_RGB_COLORS,
+            );
+            if ret == 0 {
+                return Err(Error::capture("GetDIBits (region) failed"));
+            }
+        }
+        Ok(Some((rw, rh, pixels)))
+    }
 }
 
 impl Drop for FastCap {
@@ -236,7 +384,57 @@ impl Capture for GdiCapture {
         Ok(true) // GDI 无从判断画面是否变化,保守视为已变
     }
 
+    fn grab_region(&mut self, rect: Rect) -> Result<Option<Frame>> {
+        // 先量一次权威桌面尺寸(分辨率变化后跟上),区域越界检查用的是它。
+        let _ = self.inner.resize_if_needed();
+        Ok(self
+            .inner
+            .grab_region_pixels(rect)?
+            .map(|(w, h, pixels)| Frame::bgra8(w, h, pixels)))
+    }
+
     fn backend(&self) -> &'static str {
         "gdi"
+    }
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+
+    /// 区域直抓:返回的帧尺寸就是请求的 w×h,缓冲长度与帧头一致;越界/空区域返回 None
+    /// 让上层回退。显示会话不可用时(锁屏 / CI 无桌面)跳过,不把环境问题当代码失败。
+    #[test]
+    fn grab_region_size_and_bounds() {
+        let Ok(mut cap) = GdiCapture::new_primary() else {
+            eprintln!("no display session; skipping GDI region test");
+            return;
+        };
+        let full = cap.grab().expect("全屏抓取应成功");
+        let (sw, sh) = (full.width, full.height);
+
+        // 主屏左上角 64x48 区域。
+        let sub = cap
+            .grab_region(Rect::new(0, 0, 64, 48))
+            .expect("区域抓取不应报错")
+            .expect("在原点是合法区域");
+        assert_eq!((sub.width, sub.height), (64, 48));
+        assert_eq!(sub.pixels.len(), 64 * 48 * 4);
+
+        // 直接区域抓取应与"全屏再裁剪"逐字节一致(左上角 (0,0) 的同一次抓取语义)。
+        // 静态桌面下两次抓取画面不变;若屏幕正在动,只比尺寸不比像素。
+        let full2 = cap.grab().expect("全屏抓取应成功");
+        let cropped = full2.crop(Rect::new(0, 0, 64, 48));
+        if cropped.pixels == sub.pixels {
+            // 静态桌面:逐字节一致,最理想。
+        } else {
+            // 动态桌面:至少确认裁出来的是同一块数据布局(尺寸/格式),不误判为 bug。
+            assert_eq!((cropped.width, cropped.height), (sub.width, sub.height));
+            assert_eq!(cropped.format, sub.format);
+        }
+
+        // 空区域 / 越界 → None(回退全屏路径),不报错、不截断。
+        assert!(cap.grab_region(Rect::new(0, 0, 0, 10)).unwrap().is_none());
+        assert!(cap.grab_region(Rect::new(sw, sh, 4, 4)).unwrap().is_none());
     }
 }

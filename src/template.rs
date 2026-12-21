@@ -122,7 +122,30 @@ impl Template {
         // `with_guessed_format` 仍优先按扩展名推断,与原 `image::open` 行为一致。
         let path = path.as_ref();
         let reader = ImageReader::open(path)?.with_guessed_format()?;
-        let mut decoder = reader.into_decoder()?;
+        let decoder = reader.into_decoder()?;
+        Self::from_decoder(decoder)
+    }
+
+    /// 从**内存字节**加载模板(PNG / JPEG / WebP),语义与 [`Template::load`] 完全一致:
+    /// 同样检测 alpha→掩码、同样施加尺寸/字节预算,挡住"解压炸弹"。
+    ///
+    /// 给 `include_bytes!` 把模板编进二进制的场景用 —— 省掉运行期读文件:
+    ///
+    /// ```
+    /// use pixhunt::Template;
+    /// let bytes = include_bytes!("../README.md"); // 换成真实的 png 路径
+    /// // 真·模板:[u8] 必须是合法图片,否则返回 Error::Image
+    /// assert!(Template::load_from_memory(bytes).is_err());
+    /// ```
+    pub fn load_from_memory(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let reader =
+            ImageReader::new(std::io::Cursor::new(bytes.as_ref())).with_guessed_format()?;
+        let decoder = reader.into_decoder()?;
+        Self::from_decoder(decoder)
+    }
+
+    /// `load` / `load_from_memory` 共用的解码核心:施加预算、解码、alpha→掩码。
+    fn from_decoder(mut decoder: impl ImageDecoder) -> Result<Self> {
         let (w, h) = decoder.dimensions();
         let pixels = Self::check_template_size(w as usize, h as usize)?;
 
@@ -650,6 +673,24 @@ mod tests {
         assert_eq!((t.width, t.height), (4, 3));
         assert_eq!(t.rgb.len(), 4 * 3 * 3);
         assert!(t.mask.is_none());
+    }
+
+    /// 内存字节路径与落盘路径结果一致(含 alpha→掩码)。
+    #[test]
+    fn load_from_memory_matches_load() {
+        let path = temp_path("from_memory");
+        let mut img = image::RgbaImage::new(4, 3);
+        img.put_pixel(0, 0, image::Rgba([10, 20, 30, 0])); // 透明→掩码
+        img.put_pixel(1, 1, image::Rgba([40, 50, 60, 255]));
+        img.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let from_file = Template::load(&path).expect("落盘路径");
+        let from_mem = Template::load_from_memory(&bytes).expect("内存路径");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(from_file.rgb, from_mem.rgb);
+        assert_eq!(from_file.mask, from_mem.mask);
+        // 透明像素确实被掩掉。
+        assert!(!from_mem.mask.as_ref().unwrap()[0]);
     }
 
     /// 16 位 PNG 是**合法 PNG**,不能被解码前的字节预算拒掉。

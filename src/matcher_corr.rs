@@ -11,9 +11,10 @@
 
 use std::cell::RefCell;
 
-use crate::frame::Frame;
+use crate::frame::{Frame, Rect};
 use crate::matcher::{Match, Matcher};
 use crate::template::Template;
+use crate::Error;
 
 use corrmatch::{
     CompileConfigNoRot, CompiledTemplate, ImageView, MatchConfig, Matcher as CorrInner,
@@ -180,6 +181,116 @@ impl CorrMatcher {
         *cache = Some(Cached { key, inner });
         Some(())
     }
+
+    /// 带明确错误的查找入口:模板带掩码时返回 [`Error`],而不是在 release 下静默
+    /// 把被掩像素算进 ZNCC(那会给出一个看似正常、实则错误的坐标,自动化会照着它点)。
+    ///
+    /// [`Matcher::find`] 因为返回 `Option<Match>` 没有错误通道,只能对带掩码模板
+    /// 退化为 `None` 并打一条 warn;要拿到具体原因就用这个方法。
+    pub fn try_find(&self, frame: &Frame, tpl: &Template) -> crate::Result<Option<Match>> {
+        if tpl.mask.is_some() {
+            return Err(masked_template_error());
+        }
+        Ok(self.find_core(frame, tpl))
+    }
+
+    /// 带明确错误的多结果查找入口:语义与 [`Matcher::find_all`] 相同,但模板带掩码时
+    /// 返回 [`Error`] 而不是静默返回空/错结果。
+    pub fn try_find_all(
+        &self,
+        frame: &Frame,
+        tpl: &Template,
+        region: Rect,
+        max: usize,
+    ) -> crate::Result<Vec<Match>> {
+        if tpl.mask.is_some() {
+            return Err(masked_template_error());
+        }
+        Ok(self.find_all_core(frame, tpl, region, max))
+    }
+
+    /// 真正的单结果匹配(无掩码校验;调用方需先确认 `tpl.mask.is_none()`)。
+    fn find_core(&self, frame: &Frame, tpl: &Template) -> Option<Match> {
+        self.ensure_compiled(tpl)?;
+        frame.to_gray_into(&mut self.gray.borrow_mut());
+        let cache = self.cache.borrow();
+        let gray = self.gray.borrow();
+        let inner = &cache.as_ref()?.inner;
+        let view = ImageView::from_slice(&gray, frame.width, frame.height).ok()?;
+        let res = inner.match_image(view).ok()?;
+        if res.score < self.cfg.min_score {
+            return None;
+        }
+        Some(Match {
+            x: res.x as i32,
+            y: res.y as i32,
+            score: res.score,
+        })
+    }
+
+    /// 多结果匹配:借 corrmatch 的 `match_image_topk` 一次拿到多个候选,再按 pixhunt
+    /// 的契约做"最终分数门槛 + 模板尺寸非重叠抑制 + (y,x) 升序"后处理。
+    ///
+    /// corrmatch 自带的 NMS 用的是固定 `nms_radius`(6px),与 pixhunt "x 相差小于模板
+    /// 宽度且 y 相差小于模板高度算同一个"的口径不同,所以这里自己做一遍抑制。
+    fn find_all_core(&self, frame: &Frame, tpl: &Template, region: Rect, max: usize) -> Vec<Match> {
+        if self.ensure_compiled(tpl).is_none() {
+            return Vec::new();
+        }
+        let r = frame.clamp(region);
+        let sub = frame.crop(r);
+        sub.to_gray_into(&mut self.gray.borrow_mut());
+        // `max == 0` 表示不限,但 topk 必须给个具体 k:取一个足够大的上限,避免
+        // 平坦画面上把候选全收进来(那既没意义又拖慢)。
+        let k = if max == 0 { 64 } else { max };
+        let cache = self.cache.borrow();
+        let gray = self.gray.borrow();
+        let view = match ImageView::from_slice(&gray, sub.width, sub.height) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+        let inner = match cache.as_ref() {
+            Some(c) => &c.inner,
+            None => return Vec::new(),
+        };
+        let cands = match inner.match_image_topk(view, k) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+        let mut found: Vec<Match> = cands
+            .into_iter()
+            .filter(|c| c.score >= self.cfg.min_score)
+            .map(|c| Match {
+                x: c.x as i32 + r.x as i32,
+                y: c.y as i32 + r.y as i32,
+                score: c.score,
+            })
+            .collect();
+        // topk 按分数降序返回;pixhunt 的契约是按 (y,x) 升序,重叠时留最上最左。
+        found.sort_by_key(|m| (m.y, m.x));
+        let (tw, th) = (tpl.width.max(1) as i32, tpl.height.max(1) as i32);
+        let mut kept: Vec<Match> = Vec::with_capacity(found.len());
+        for m in found {
+            let overlaps = kept
+                .iter()
+                .any(|p| (m.x - p.x).abs() < tw && (m.y - p.y).abs() < th);
+            if overlaps {
+                continue;
+            }
+            kept.push(m);
+            if max != 0 && kept.len() >= max {
+                break;
+            }
+        }
+        kept
+    }
+}
+
+fn masked_template_error() -> Error {
+    Error::capture(
+        "CorrMatcher 不支持带掩码(zNCC 无掩码接口):透明区会参与打分,结果不可信;\
+         改用 RgbMatcher,或去掉 mask 后重试",
+    )
 }
 
 impl Default for CorrMatcher {
@@ -190,32 +301,28 @@ impl Default for CorrMatcher {
 
 impl Matcher for CorrMatcher {
     fn find(&self, frame: &Frame, tpl: &Template) -> Option<Match> {
-        // ZNCC 是整块灰度相关,corrmatch 没有掩码接口:带掩码的模板里被掩掉的
-        // 像素(透明区)仍会连同其 RGB 参与打分,结果可能与 RgbMatcher 不一致。
-        // 不静默——debug 构建下明确提示,release 构建零开销。
-        debug_assert!(
-            tpl.mask.is_none(),
-            "CorrMatcher 不支持带掩码的模板:透明区域会参与 ZNCC 打分,请改用 RgbMatcher"
-        );
-        self.ensure_compiled(tpl)?;
-
-        // 帧灰度 -> 复用的 scratch 缓冲
-        frame.to_gray_into(&mut self.gray.borrow_mut());
-
-        let cache = self.cache.borrow();
-        let gray = self.gray.borrow();
-        let inner = &cache.as_ref()?.inner;
-        let view = ImageView::from_slice(&gray, frame.width, frame.height).ok()?;
-        let res = inner.match_image(view).ok()?;
-        // 最终阈值在 pixhunt 侧把关(见 `CorrConfig::min_score`)。
-        if res.score < self.cfg.min_score {
+        if tpl.mask.is_some() {
+            // trait 契约是 Option,没有错误通道:只能退化为"未命中"并留一条 warn,
+            // 绝不能像旧版那样在 release 下静默算出一个错误坐标。要拿到具体原因
+            // 请用 `CorrMatcher::try_find`。
+            px_warn!(
+                op = "corr_masked_template",
+                "CorrMatcher 收到带掩码的模板,已拒绝匹配(返回未命中);改用 RgbMatcher 或 try_find 获取错误"
+            );
             return None;
         }
-        Some(Match {
-            x: res.x as i32,
-            y: res.y as i32,
-            score: res.score,
-        })
+        self.find_core(frame, tpl)
+    }
+
+    fn find_all(&self, frame: &Frame, tpl: &Template, region: Rect, max: usize) -> Vec<Match> {
+        if tpl.mask.is_some() {
+            px_warn!(
+                op = "corr_masked_template",
+                "CorrMatcher 收到带掩码的模板,已拒绝 find_all(返回空);改用 RgbMatcher 或 try_find_all 获取错误"
+            );
+            return Vec::new();
+        }
+        self.find_all_core(frame, tpl, region, max)
     }
 }
 
@@ -361,6 +468,64 @@ mod tests {
             m.find(&no_target, &t).is_none(),
             "低置信假峰值必须被默认 min_score 拦住"
         );
+    }
+
+    /// 带掩码模板:try_find 明确报错(不再 release 静默算错),trait find 退化为未命中。
+    #[test]
+    fn masked_template_reports_error_not_wrong_match() {
+        let (w, h) = (256usize, 256usize);
+        let mut px = noisy_bg(w, h);
+        let rgb = paste_textured(&mut px, w, 150, 120, 32);
+        let frame = Frame::rgba8(w, h, px);
+        let mut t = Template::from_rgb(rgb, 32, 32);
+        // 把整块模板掩掉(任意非 None 的 mask 都应被拒)。
+        t.mask = Some(vec![true; 32 * 32]);
+
+        let m = CorrMatcher::new();
+        let err = m.try_find(&frame, &t).expect_err("带掩码必须报错");
+        assert!(err.to_string().contains("掩码"), "错误应说明原因: {err}");
+        // trait 入口不 panic、返回未命中(而不是错误坐标)。
+        assert!(m.find(&frame, &t).is_none());
+        assert!(m.try_find_all(&frame, &t, frame.full_rect(), 2).is_err());
+        assert!(m.find_all(&frame, &t, frame.full_rect(), 2).is_empty());
+    }
+
+    /// find_all 至少能给出两个不重叠的命中,并兑现 (y,x) 升序 + max 上限。
+    #[test]
+    fn find_all_returns_multiple_nonoverlapping_hits() {
+        let (w, h) = (512usize, 512usize);
+        let mut px = noisy_bg(w, h);
+        let rgb = paste_textured(&mut px, w, 100, 80, 32);
+        // 第二块同样的模板,相隔足够远(不重叠)。
+        for yy in 0..32 {
+            for xx in 0..32 {
+                let src = ((80 + yy) * w + (100 + xx)) * 4;
+                let dst = ((300 + yy) * w + (350 + xx)) * 4;
+                let quad = [px[src], px[src + 1], px[src + 2], px[src + 3]];
+                px[dst..dst + 4].copy_from_slice(&quad);
+            }
+        }
+        let frame = Frame::rgba8(w, h, px);
+        let t = Template::from_rgb(rgb, 32, 32);
+        let m = CorrMatcher::new();
+        let hits = m.find_all(&frame, &t, frame.full_rect(), 0);
+        assert!(hits.len() >= 2, "应找到至少两处,实际 {} 个", hits.len());
+        // 按 (y,x) 升序,且彼此不重叠(模板 32x32)。
+        for pair in hits.windows(2) {
+            assert!(
+                (pair[0].y, pair[0].x) <= (pair[1].y, pair[1].x),
+                "结果应按 (y,x) 升序: {:?}",
+                hits
+            );
+            assert!(
+                (pair[0].x - pair[1].x).abs() >= 32 || (pair[0].y - pair[1].y).abs() >= 32,
+                "结果不应重叠: {:?}",
+                hits
+            );
+        }
+        // max 上限生效。
+        let limited = m.find_all(&frame, &t, frame.full_rect(), 1);
+        assert_eq!(limited.len(), 1);
     }
 
     /// 非法参数被夹到安全下限,而不是导致静默失败。

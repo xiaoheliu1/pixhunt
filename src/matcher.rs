@@ -79,9 +79,9 @@ pub trait Matcher {
     /// 实现方应当让 `max` **真的限制工作量**(攒够就停止扫描),而不是扫完再截断 ——
     /// [`RgbMatcher`] 就是这么做的,所以 `max = 2` 是判"命中是否唯一"的廉价守卫
     /// (1920x1200 有纹理帧 + 48x48 模板实测 `--release` ~3.3ms 串行 / ~2.2ms parallel,
-    /// 与再搜一遍同量级)。用**默认实现**
-    /// 的匹配器(如 `CorrMatcher`,feature `match-corr`)只会返回 1 个,拿它当守卫会
-    /// 恒判"唯一"。
+    /// 与再搜一遍同量级)。用**默认实现**的匹配器只会返回 1 个,拿它当守卫会
+    /// 恒判"唯一"——内置的两个匹配器(`RgbMatcher`、feature `match-corr` 下的
+    /// `CorrMatcher`)都已覆写本方法,不受此限。
     fn find_all(&self, frame: &Frame, tpl: &Template, region: Rect, max: usize) -> Vec<Match> {
         let mut v = match self.find_in(frame, tpl, region) {
             Some(m) => vec![m],

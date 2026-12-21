@@ -56,6 +56,9 @@ capture-xcap = ["dep:xcap"]
 capture-gdi = ["dep:windows"]
 capture-dxgi = ["dep:windows"]
 capture-window = ["dep:windows"]
+# Windows 便捷开关:一行开启三个 Windows 专有后端(GDI / DXGI / 窗口)。
+# 不进 default —— 保持与 0.8.x 一致的"默认跨平台"体验,需要快后端时显式加。
+capture-windows = ["capture-gdi", "capture-dxgi", "capture-window"]
 match-corr = ["dep:corrmatch"]
 # weak dep feature:仅在 match-corr 已启用时才把 rayon 传导给 corrmatch,
 # 单独开 parallel 不会硬拉 corrmatch 依赖树。
@@ -63,7 +66,13 @@ parallel = ["dep:rayon", "corrmatch?/rayon"]
 tracing = ["dep:tracing"]
 
 [package.metadata.docs.rs]
-all-features = true
+# 不能 all-features:true 会拉入 xcap,其构建脚本依赖 libpipewire/libclang 等系统库,
+# docs.rs 环境没有这些包 → 构建失败(0.8.0 起在线文档一直是 404)。
+# 核心文档(match-corr/parallel/tracing)是纯 Rust,不碰系统库,能在线构建。
+# 代价:Windows 专有变体 Gdi/Dxgi/Window/Auto 受 cfg(windows) 门控,docs.rs 在
+# Linux 上构建,这些变体仍不会出现在线文档里 —— 需看本地文档或源码。
+no-default-features = true
+features = ["match-corr", "parallel", "tracing"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [profile.release]

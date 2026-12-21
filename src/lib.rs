@@ -120,7 +120,7 @@ pub use capture::Capture;
 pub use capture::XCapCapture;
 pub use color::{ColorBlob, ColorSpec, FindColor};
 pub use error::{Error, Result};
-pub use finder::{CaptureKind, Finder, MatchKind};
+pub use finder::{CaptureKind, Finder, MatchKind, PollOutcome};
 pub use frame::{Frame, PixelFormat, Rect};
 pub use matcher::{Match, Matcher, RgbMatcher};
 pub use template::Template;
