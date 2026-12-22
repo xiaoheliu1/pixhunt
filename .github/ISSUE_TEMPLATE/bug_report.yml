@@ -1,0 +1,87 @@
+name: 报 bug
+description: 行为与文档不符、编译失败、找不到图、崩溃等
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        谢谢反馈。请先翻一下 [常见问题排查](https://github.com/xiaoheliu1/pixhunt/blob/master/docs/GUIDE.md) 第 11 章——很多"找不到"是 DPI 缩放、模板与运行时不同倍率、`parallel` 在平坦画面退化等已知情形。
+
+  - type: input
+    id: version
+    attributes:
+      label: pixhunt 版本
+      placeholder: "例如 1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: features
+    attributes:
+      label: 启用的 features
+      description: Cargo.toml 里 pixhunt 那一行原文
+      placeholder: 'pixhunt = { version = "1.0", features = ["capture-dxgi", "match-corr"] }'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Android / iOS
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: rustc
+    attributes:
+      label: rustc 版本与目标三元组
+      placeholder: "rustc 1.89.0, x86_64-pc-windows-msvc"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题出在哪一层
+      options:
+        - 截图后端(GDI / DXGI / xcap / Window)
+        - 匹配核心(Rgb / Corr / 颜色搜索)
+        - Finder(轮询 / 缓存 / region / diff)
+        - 编译或 feature 组合
+        - 文档与代码不符
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 实际结果,以及期望结果。最好附上完整报错文本。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 最小复现
+      description: 能跑通的一段代码。找不到图的问题,请附上模板图与屏幕截图,并说明 tolerance、region、MatchKind。
+      render: rust
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 已确认
+      options:
+        - label: 用的是 `--release` 构建(debug 慢一个数量级,见 README 性能一节)
+        - label: 模板与运行时是同后端、同缩放倍率截取的
+        - label: 已看过 GUIDE 第 11 章排查条目
