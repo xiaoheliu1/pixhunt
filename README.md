@@ -158,7 +158,10 @@ let m = finder.find_on_screen(&tpl)?; // 相对该窗口客户区的坐标
   错误坐标;现在 `try_*` 明确报错,trait 的 `find`/`find_all` 则退化为未命中/空并打 warn。
 - **`CorrMatcher` 实现 `find_all`**:此前它只返回 1 个,导致 `find_on_screen` 的"唯一性
   守卫"(`find_all_on_screen(&tpl, 2)`)在 Corr 下恒判唯一;现在借 corrmatch 的 topk +
-  模板尺寸非重叠抑制给出多个结果,按 (y,x) 升序。
+  模板尺寸非重叠抑制给出多个结果,按 (y,x) 升序。**上限 2 个**:corrmatch 的
+  `match_image_topk(k)` 在 k>2 时粗筛参数被拉大、精修质量显著下降(实测 k=64 时两处
+  满分目标全漏、返回的是低分假峰),因此 k 钉在 2。判唯一(`max=2`)不受影响;
+  要"找很多个"请用 `RgbMatcher`。
 - **颜色搜索缓存**:`find_color_on_screen` 现在和 `find_on_screen` 一样,画面未变且 spec /
   `min_area` / region / 帧几何不变时复用上次结果,轮询状态灯/血条省掉重复扫描。
 - **GDI 区域直抓**:`GdiCapture` 也实现了 `grab_region`(此前只有 xcap),主屏原点 (0,0)

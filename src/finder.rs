@@ -187,6 +187,8 @@ impl Finder {
     /// 数量级(同尺寸纯色帧实测 ~1µs)。内置的两个匹配器(`RgbMatcher` 与 feature
     /// `match-corr` 下的 `CorrMatcher`)都已覆写 [`Matcher::find_all`],这个守卫在它们下
     /// 都能真正数出多个命中;自己实现 `Matcher` 且没覆写 `find_all` 的才会恒判"唯一"。
+    /// 注意 `CorrMatcher` 的 `find_all` 最多返回 2 个(corrmatch 的 topk 精度约束),
+    /// 判唯一够用,但找更多目标请用 `RgbMatcher`。
     pub fn find_on_screen(&mut self, tpl: &Template) -> Result<Option<Match>> {
         let _t0 = px_timer!();
         let (changed, origin) = self.grab_scoped()?;

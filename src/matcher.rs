@@ -81,7 +81,8 @@ pub trait Matcher {
     /// (1920x1200 有纹理帧 + 48x48 模板实测 `--release` ~3.3ms 串行 / ~2.2ms parallel,
     /// 与再搜一遍同量级)。用**默认实现**的匹配器只会返回 1 个,拿它当守卫会
     /// 恒判"唯一"——内置的两个匹配器(`RgbMatcher`、feature `match-corr` 下的
-    /// `CorrMatcher`)都已覆写本方法,不受此限。
+    /// `CorrMatcher`)都已覆写本方法,不受此限。`CorrMatcher` 因 topk 精度约束最多
+    /// 返回 2 个,判唯一够用;"找很多个"请用 `RgbMatcher`。
     fn find_all(&self, frame: &Frame, tpl: &Template, region: Rect, max: usize) -> Vec<Match> {
         let mut v = match self.find_in(frame, tpl, region) {
             Some(m) => vec![m],

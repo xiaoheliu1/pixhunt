@@ -1295,7 +1295,8 @@ pub trait Matcher {
 - `find_all` 默认**只返回 1 个结果**(trait 的默认实现)。本轮起内置的 `RgbMatcher` 与
   `CorrMatcher` **都已覆写**它,所以内置匹配器下 `find_all_on_screen` 不再恒判"唯一";
   自己实现 `Matcher` 且没覆写 `find_all` 的,仍会只拿到 1 个、8.1.3 的"数到 2 判唯一"
-  守卫在它下面恒判"唯一",别拿它当证据。
+  守卫在它下面恒判"唯一",别拿它当证据。`CorrMatcher` 的覆写**最多返回 2 个**(上游
+  topk 精度约束,见 8.7),判唯一够用、找更多目标请用 `RgbMatcher`。
 
 #### 8.6.2 `RgbMatcher`
 
@@ -2061,12 +2062,15 @@ rustc --version        # 确认 ≥ 1.89
 
 ### 11.10 在线文档(docs.rs)打不开或显示构建失败
 
-这不是本 crate 的代码问题:**已核实 `pixhunt-0.8.0` 在 docs.rs 的构建状态就是 failed**
-(去 crate 页面的 "Builds" 看)。它要构建 `xcap`,而 `xcap` 的构建脚本需要系统库(libclang、
-PipeWire 头文件等),docs.rs 环境没有。
+根因是构建依赖:docs.rs 过去用 `all-features = true`,会拉入 `xcap`,而 `xcap` 的构建
+脚本需要系统库(libclang / PipeWire 等),docs.rs 环境没有 —— `pixhunt-0.8.0` 起一直是
+failed(去 crate 页面的 "Builds" 看)。本轮已修正 `[package.metadata.docs.rs]`:改为
+`no-default-features = true` + 只开核心 feature(`match-corr` / `parallel` / `tracing`),
+不再拉入 `xcap`,核心 API 文档应能在线构建。
 
-连带后果:整份在线文档都出不来,`CaptureKind::Gdi` / `Dxgi` / `Window` / `Auto` 这些
-`#[cfg(windows)]` 变体自然也不会在 docs.rs 上出现 —— 别以为"库里没这个功能"。看本地文档:
+仍然看不到的:`CaptureKind::Gdi` / `Dxgi` / `Window` / `Auto` 这些 `#[cfg(windows)]`
+变体 —— docs.rs 在 Linux 上构建,它们受平台门控不会出现在线文档里,别以为"库里没这个
+功能"。看本地文档:
 
 ```powershell
 cargo doc --no-deps --open
@@ -2095,7 +2099,9 @@ cargo doc --no-deps --open
    换 `MatchKind::Corr` 才有真正的相似度(见 8.2.3)。
 
 本轮起 `CorrMatcher` 已覆写 `find_all`(见 8.1.4),上面第 1 步的"数到 2 判唯一"守卫在
-它下面不再是恒判;但评分/NMS 口径与 `Rgb` 不同,判唯一前仍建议看分数。
+它下面不再是恒判;但评分/NMS 口径与 `Rgb` 不同,判唯一前仍建议看分数。另外受
+corrmatch 的 topk 精度约束,`Corr` 的 `find_all` **最多返回 2 个**(k>2 时上游粗筛参数
+被拉大,实测会漏掉真目标、返回低分假峰)——判唯一够用,要"找很多个"请用 `Rgb`。
 
 ---
 
