@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// 长到一次正常等待(几百毫秒到几秒)不会被刷屏。
 ///
 /// 没拿 `#[cfg(feature = "tracing")]` 括住是因为两个公开入口**无条件**把它传给
-/// [`Finder::poll`](那个参数长什么样见它自己的注释);括上它就得在调用点再套一层 cfg。
+/// [`Finder::poll`] —— 那个参数长什么样见它自己的注释;括上它就得在调用点再套一层 cfg。
 /// 关掉 feature 时它只是个没人看的常量,不占也不花什么。
 const POLL_PROGRESS: Duration = Duration::from_secs(5);
 
@@ -291,14 +291,14 @@ impl Finder {
     /// - 大到加不进当前时刻的值(典型入参 [`Duration::MAX`])视为**永不超时**,不会 panic;
     /// - [`Duration::ZERO`] 是**只看一眼**——仍会截一帧、找一次,没命中就立刻返回 `None`。
     ///
-    /// `interval` 必须是**非零**间隔:传 [`Duration::ZERO`] 会得到
-    /// [`Error::Capture`](v0.11 起;此前它是"圈间不额外睡"的全速自旋,能把单核打满)。
+    /// `interval` 必须是**非零**间隔:传 [`Duration::ZERO`] 会得到 [`Error::Capture`]
+    /// (v0.11 起;此前它是"圈间不额外睡"的全速自旋,能把单核打满)。
     /// 确实要"截到屏幕刷不动为止"的极限节奏,按文档自己拿
     /// [`Finder::find_on_screen`] 组循环,节流责任回到调用方。
     ///
     /// ⚠️ 一旦进来就**没有中途叫停的通道**:只有"命中""到点""截图报错"三个出口,期间
     /// 既没有回调也读不到任何外部标志(想按个键就收手、想让取消生效,这里做不到)。
-    /// 要能随时停就用 [`Finder::find_until_with`](传一个取消回调)。
+    /// 要能随时停就传一个取消回调,用 [`Finder::find_until_with`]。
     ///
     /// 等待过程的可见性:开 feature `tracing` 时,每等满 5 秒会多一条
     /// `op = "poll_progress"` 的 trace(已等了多久、拍了几次)。进度在每轮搜索结束后
