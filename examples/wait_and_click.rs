@@ -3,6 +3,11 @@
 //!
 //! 仅 Windows 演示(点击的是屏幕绝对坐标);其他平台本示例只打印说明。
 //!
+//! ⚠️ **DPI 缩放**:pixhunt 返回的是**物理像素**坐标。Windows 显示缩放为
+//! 125%/150% 时,若进程未声明 DPI 感知,系统会对坐标做虚拟化,直接拿物理坐标
+//! 点击可能点偏。本示例假设 100% 缩放;缩放场景请在程序清单里声明
+//! Per-Monitor DPI Aware(或自行按缩放因子换算坐标)后再点。
+//!
 //! ```text
 //! cargo run --release --features capture-gdi --example wait_and_click -- path/to/button.png
 //! ```
@@ -32,6 +37,7 @@ fn main() -> pixhunt::Result<()> {
 
     // 2) 手:enigo 移动 + 左键点击模板中心。pixhunt 与键鼠解耦,坐标即接口。
     //    键鼠库自己的错误用 `capture_from` 挂在 source 上,别只留一句字符串。
+    //    ⚠️ 显示缩放非 100% 时物理坐标直接点击可能点偏,见文件头部的 DPI 说明。
     let (cx, cy) = m.center(&tpl);
     println!("命中 @ ({}, {}),点击中心 ({cx}, {cy})", m.x, m.y);
     let mut enigo = Enigo::new(&Settings::default())

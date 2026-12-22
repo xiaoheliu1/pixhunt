@@ -6,6 +6,57 @@
 > 1.0 之前的历史按当时版本号原样保留(含"未采纳的建议"及理由),便于回溯决策;
 > 1.0 起的稳定性承诺见 README 的"1.0 稳定性承诺"一节。
 
+## v1.0.0 变更
+
+**1.0 稳定版**。自本版本起遵循 SemVer:1.x 内不破坏公开 API、feature 与 MSRV(1.89),
+详见 README 的"1.0 稳定性承诺"。匹配语义、命中集合、`(y, x)` 顺序、`score` / `tolerance`
+口径与 v0.11 完全一致;唯一的编译面变化是给公开枚举加了 `#[non_exhaustive]`
+(见下面"升级到 v1.0")。
+
+新增(相对 v0.11):
+
+- **`RgbMatcher::nearest` / `nearest_in` + `NearestMatch`**:诊断入口。整帧(或指定区域)
+  里找与模板"最接近"的位置,返回左上角坐标、差异像素占比 `diff_ratio` 与平均通道绝对差
+  `mean_abs_diff`,用来回答"为什么 `find` 找不到"——是位置偏了、颜色偏了还是图根本不对。
+  不影响任何既有查找路径。
+- **`Finder::diff_since_last_detail` + `DiffResult`**:`diff_since_last` 的增强版,除变化
+  像素数外还给出变化像素的最小包围盒(屏幕绝对坐标),可直接喂给 `set_region` 做
+  "只搜变化部分"。无变化时 `bbox` 为 `None`;无基线 / 布局变化时保守为整个受检区域。
+  旧 `diff_since_last` 原样保留。
+- **`examples/core_only.rs`**:演示 `default-features = false` 的 core-only 用法
+  (宿主自抓帧、`Frame::rgba8` 注入),面向安卓等无截屏后端的平台。
+- **CONTRIBUTING.md 与 issue 模板**:贡献指南与问题反馈入口。
+
+发布材料 / 工程:
+
+- **公开枚举加 `#[non_exhaustive]`**:`Error` / `CaptureKind` / `MatchKind` / `PollOutcome` /
+  `PixelFormat`。1.0 之后给它们新增变体不再构成破坏性变更;代价是下游穷尽 `match`
+  需要补通配分支(见迁移表)。赶在 1.0 冻结前做,之后不再有此窗口。
+- **LICENSE-APACHE 补全为 Apache-2.0 许可证全文**(此前是指向官网的短指针,
+  不满足再分发时附全文的要求)。
+- **CI 增加 macOS 矩阵**:README 宣称跨平台,xcap 支持 macOS,此前只在
+  Windows / Linux 上验证过。
+- **刷新 Cargo.lock**:清掉 serde / pin-project-lite / async-executor 等已被 yank 的
+  锁定版本(锁不入库,不影响下游解析;刷新后全量测试通过)。
+- **`CorrMatcher` 的编译/匹配失败不再静默**:此前 `CorrTemplate` 构造、模板编译、
+  帧视图构造、corrmatch 匹配失败都无声返回未命中/空,与"为什么找不到"的诊断理念
+  不一致。现在这些路径在开 feature `tracing` 时各打一条 `op = "corr_compile"` /
+  `"corr_match"` 的 warn(带掩码模板的 warn 此前已有);返回值口径不变。
+- 文档修正:示例数量口径(实为 7 个)、GUIDE 附录速查表补 `nearest` / `nearest_in` /
+  `NearestMatch` / `diff_since_last_detail` / `DiffResult`、README 片段 `let mut finder`、
+  `wait_and_click` 示例内补 DPI 缩放提醒。
+
+## 升级到 v1.0 (breaking)
+
+行为无任何变化;编译面只有一处——五个公开枚举标记了 `#[non_exhaustive]`:
+
+| v0.11 | v1.0 |
+| --- | --- |
+| 下游可以对 `Error` / `CaptureKind` / `MatchKind` / `PollOutcome` / `PixelFormat` 写**穷尽 `match`**(不带 `_` 分支) | 这些枚举是 `#[non_exhaustive]`,跨 crate 穷尽 `match` 编不过,需补 `_ => ...` 通配分支。**构造变体、`if let`、匹配部分变体的写法均不受影响** |
+
+其余一切不变:API 签名、feature 组合、MSRV(1.89)、命中结果与顺序。从 0.11 升级
+通常只需给上述枚举的穷尽 `match` 补一个通配分支。
+
 ## v0.11 变更
 
 次版本号级别,含**三处破坏性改动**(见下面"升级到 v0.11")。来源是一轮对抗式审查,

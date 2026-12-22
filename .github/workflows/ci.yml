@@ -21,7 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # macOS 验证 README 宣称的跨平台(xcap 走 CoreGraphics,无需额外系统包);
+        # Windows 专有后端与 enigo 示例都有 cfg 门控,在 macOS 上自动跳过。
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

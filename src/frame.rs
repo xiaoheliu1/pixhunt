@@ -1,7 +1,10 @@
 //! 一帧画面的统一表示(截图后端产出它,匹配器消费它)。
 
 /// 每像素 4 字节时的通道顺序。
+///
+/// `#[non_exhaustive]`:1.x 内可能新增变体,跨 crate 的穷尽 `match` 需带 `_` 分支。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum PixelFormat {
     Rgba8,
     Bgra8,

@@ -45,7 +45,10 @@ if let Some(m) = finder.find_on_screen(&tpl)? {
   强制抬升,会留到 2.0 并在 [CHANGELOG.md](CHANGELOG.md) 写明。
 - **错误链可保留**:`Error::Capture { message, source }` 的命名字段结构不变,可继续用
   `source()` 取回底层错误。但**错误文案不算稳定契约**(会随排错需要润色),不要按文本分支;
-  要判断错误类别请 `match` 变体。
+  要判断错误类别请 `match` 变体(记得带 `_` 通配分支,见下条)。
+- **公开枚举是 `#[non_exhaustive]`**:`Error` / `CaptureKind` / `MatchKind` / `PollOutcome` /
+  `PixelFormat` 在 1.x 内**可能新增变体**(新增不算破坏)。跨 crate 对它们写穷尽 `match`
+  需要带 `_ => ...` 通配分支;构造变体与 `if let` 不受影响。
 
 不承诺的部分:性能数字(依机器而异,只当量级参考)、`tracing` 事件的字段名、示例与文档
 的措辞、内部实现——这些可以在 1.x 内调整。
@@ -57,7 +60,7 @@ if let Some(m) = finder.find_on_screen(&tpl)? {
   核心概念、**全部对外 API 逐个详解**(真实签名 + 参数 + 返回 + 坑)、任务配方、性能调参、
   报错排查、API 速查表。
 - `cargo doc --no-deps --open` —— 本地生成的 API 参考(以源码注释为准)。
-- `examples/` 五个可运行示例的用法见说明书 12.6。
+- `examples/` 七个可运行示例的用法见说明书 12.6。
 
 ## 设计:两个可插拔"插座"
 - **`Capture`** 负责"怎么拿到画面"。
@@ -144,7 +147,7 @@ let mut finder = Finder::builder()
 use pixhunt::{Finder, CaptureKind, MatchKind, Template, Rect};
 
 // 1) 限定区域:只在该矩形内找,返回的仍是屏幕绝对坐标
-let finder = Finder::builder()
+let mut finder = Finder::builder()
     .capture(CaptureKind::Auto)
     .matcher(MatchKind::Rgb { tolerance: 25 })
     .region(Rect::new(100, 80, 640, 480))
@@ -191,6 +194,7 @@ match finder.find_until_with(&tpl, Duration::from_secs(30), Duration::from_milli
     PollOutcome::Done(m)    => println!("命中 ({}, {})", m.x, m.y),
     PollOutcome::TimedOut   => println!("超时未出现"),
     PollOutcome::Cancelled  => println!("用户叫停"),
+    _ => {} // PollOutcome 是 #[non_exhaustive](1.0 起),跨 crate 匹配要留通配分支
 }
 // wait_gone_with 同理:PollOutcome<()>,Done(()) = 目标已消失。
 

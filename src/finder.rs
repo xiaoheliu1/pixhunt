@@ -37,6 +37,9 @@ pub struct DiffResult {
 }
 
 /// 可选的截图后端。
+///
+/// `#[non_exhaustive]`:1.x 内可能新增变体,跨 crate 的穷尽 `match` 需带 `_` 分支。
+#[non_exhaustive]
 pub enum CaptureKind {
     /// 跨平台保底(基于 `xcap` 库,输出 RGBA;只绑主显示器)。需 feature `capture-xcap`。
     #[cfg(feature = "capture-xcap")]
@@ -61,6 +64,9 @@ pub enum CaptureKind {
 }
 
 /// 可选的匹配算法。
+///
+/// `#[non_exhaustive]`:1.x 内可能新增变体,跨 crate 的穷尽 `match` 需带 `_` 分支。
+#[non_exhaustive]
 pub enum MatchKind {
     /// 极速 RGB 比对。`tolerance` 为每通道最大绝对差(0=精确,~25≈容差 0.1;
     /// 负数按 0 处理)。
@@ -88,7 +94,10 @@ pub enum MatchKind {
 /// 可取消轮询比不可取消的多一个出口:调用方传进来的 `cancel` 闭包返回 `true` 时
 /// [立即停止](PollOutcome::Cancelled),与"命中""超时"区分开,脚本能据此决定是
 /// 继续、报错还是走别的分支。
+///
+/// `#[non_exhaustive]`:1.x 内可能新增变体,跨 crate 的穷尽 `match` 需带 `_` 分支。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PollOutcome<T> {
     /// 等待的目标状态达成:`find_until_with` 里是命中(带坐标),`wait_gone_with`
     /// 里是目标消失(带 `()`,仅表示"达成")。
@@ -342,6 +351,7 @@ impl Finder {
     ///     PollOutcome::Done(m) => println!("在 ({}, {}) 命中", m.x, m.y),
     ///     PollOutcome::TimedOut => println!("30 秒没等到"),
     ///     PollOutcome::Cancelled => println!("用户按了停止"),
+    ///     _ => {} // PollOutcome 是 #[non_exhaustive],跨 crate 匹配要留通配分支
     /// }
     /// # }
     /// ```

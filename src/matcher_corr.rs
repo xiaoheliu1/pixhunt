@@ -162,13 +162,31 @@ impl CorrMatcher {
         if cache.as_ref().map(|c| c.key) == Some(key) {
             return Some(());
         }
-        let corr_tpl = CorrTemplate::new(tpl.to_gray(), tpl.width, tpl.height).ok()?;
+        let corr_tpl = match CorrTemplate::new(tpl.to_gray(), tpl.width, tpl.height) {
+            Ok(t) => t,
+            Err(_) => {
+                px_warn!(
+                    op = "corr_compile",
+                    "CorrTemplate 构造失败,按未命中返回;请检查模板尺寸与内容(过小/零方差?)"
+                );
+                return None;
+            }
+        };
         // 只做平移匹配:走 compile_unrotated,不构建永远用不到的角度模板库;
         // 匹配侧仍显式关闭旋转搜索,与编译产物保持一致。
         let compile_cfg = CompileConfigNoRot {
             max_levels: no_rot_levels(tpl.width, tpl.height),
         };
-        let compiled = CompiledTemplate::compile_unrotated(&corr_tpl, compile_cfg).ok()?;
+        let compiled = match CompiledTemplate::compile_unrotated(&corr_tpl, compile_cfg) {
+            Ok(c) => c,
+            Err(_) => {
+                px_warn!(
+                    op = "corr_compile",
+                    "模板编译失败,按未命中返回;请检查模板尺寸与内容"
+                );
+                return None;
+            }
+        };
         let inner = CorrInner::new(compiled).with_config(MatchConfig {
             rotation: RotationMode::Disabled,
             // 已经 `sanitize` 过,下游 `validate()` 不会再报错。
@@ -216,8 +234,26 @@ impl CorrMatcher {
         let cache = self.cache.borrow();
         let gray = self.gray.borrow();
         let inner = &cache.as_ref()?.inner;
-        let view = ImageView::from_slice(&gray, frame.width, frame.height).ok()?;
-        let res = inner.match_image(view).ok()?;
+        let view = match ImageView::from_slice(&gray, frame.width, frame.height) {
+            Ok(v) => v,
+            Err(_) => {
+                px_warn!(
+                    op = "corr_match",
+                    "帧视图构造失败(帧尺寸与缓冲不符?),按未命中返回"
+                );
+                return None;
+            }
+        };
+        let res = match inner.match_image(view) {
+            Ok(r) => r,
+            Err(_) => {
+                px_warn!(
+                    op = "corr_match",
+                    "corrmatch 匹配失败,按未命中返回;要具体原因请用 try_find"
+                );
+                return None;
+            }
+        };
         if res.score < self.cfg.min_score {
             return None;
         }
@@ -259,7 +295,13 @@ impl CorrMatcher {
         let gray = self.gray.borrow();
         let view = match ImageView::from_slice(&gray, sub.width, sub.height) {
             Ok(v) => v,
-            Err(_) => return Vec::new(),
+            Err(_) => {
+                px_warn!(
+                    op = "corr_match",
+                    "帧视图构造失败(区域尺寸与缓冲不符?),find_all 按空返回"
+                );
+                return Vec::new();
+            }
         };
         let inner = match cache.as_ref() {
             Some(c) => &c.inner,
@@ -267,7 +309,13 @@ impl CorrMatcher {
         };
         let cands = match inner.match_image_topk(view, k) {
             Ok(v) => v,
-            Err(_) => return Vec::new(),
+            Err(_) => {
+                px_warn!(
+                    op = "corr_match",
+                    "corrmatch topk 匹配失败,find_all 按空返回;要具体原因请用 try_find_all"
+                );
+                return Vec::new();
+            }
         };
         let mut found: Vec<Match> = cands
             .into_iter()

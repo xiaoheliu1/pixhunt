@@ -1,6 +1,6 @@
 # pixhunt 使用说明书(从零开始)
 
-> 适用版本:**pixhunt 1.0.0**(本仓库当前版本,已发布到 crates.io;上一版 0.11.0)。
+> 适用版本:**pixhunt 1.0.0**(本仓库当前版本;上一版 0.11.0 已发布到 crates.io,1.0.0 发布后本行同步更新)。
 > 1.0 起遵循 SemVer,1.x 内不破坏公开 API / feature / MSRV,详见 README 的"1.0 稳定性承诺"。
 > 读者假设:**你几乎没写过 Rust**,但你想在自己的屏幕上"找一张图在哪里",然后做点事。
 > 这份说明书覆盖**全部对外 API**、每个参数的含义、能直接复制运行的示例、以及报错怎么排查。
@@ -709,11 +709,13 @@ match finder.find_until_with(&tpl, Duration::from_secs(30), Duration::from_milli
     PollOutcome::Done(m)   => println!("命中 ({}, {})", m.x, m.y),
     PollOutcome::TimedOut  => println!("超时未出现"),
     PollOutcome::Cancelled => println!("用户叫停"),
+    _ => {} // PollOutcome 是 #[non_exhaustive](1.0 起),跨 crate 匹配要留通配分支
 }
 // wait_gone_with 同形状,返回 PollOutcome<()>:Done(()) = 目标已消失。
 ```
 
-- `PollOutcome<T>` 是公开 enum(`Done(T)` / `TimedOut` / `Cancelled`),已 re-export 到 crate 根。
+- `PollOutcome<T>` 是公开 enum(`Done(T)` / `TimedOut` / `Cancelled`),已 re-export 到 crate 根;
+  1.0 起标记 `#[non_exhaustive]`,穷尽 `match` 需带 `_` 分支。
 - 取消延迟 ≈ 一个 `interval`(正在睡的那段会睡完);想更灵敏就调小 interval。
 - 回调每轮都会被调用,别在里面做耗时操作。
 - 其余语义(超长 timeout、`Duration::ZERO`、`interval == ZERO` 报错)与不可取消版本一致。
@@ -1544,8 +1546,9 @@ fn report(err: &pixhunt::Error) {
 ```rust
 match err {
     pixhunt::Error::Io(_) => println!("模板文件的问题,检查路径"),
-    pixhunt::Error::Image(_) => println!("图片解码失败,当前只支持 PNG"),
+    pixhunt::Error::Image(_) => println!("图片解码失败,支持 PNG/JPEG/WebP"),
     pixhunt::Error::Capture { message, .. } => println!("截图失败:{}", message),
+    _ => println!("其他错误"), // Error 是 #[non_exhaustive](1.0 起),要留通配分支
 }
 ```
 
@@ -2209,11 +2212,13 @@ corrmatch 的 topk 精度约束,`Corr` 的 `find_all` **最多返回 2 个**(k>2
 ### 12.1 crate 根直接可用(`use pixhunt::X;`)
 
 ```
-Finder, CaptureKind, MatchKind, PollOutcome<T>  —— finder.rs
+Finder, CaptureKind, MatchKind, PollOutcome<T>, DiffResult  —— finder.rs
 Finder(方法):builder, new, find_on_screen, find_center_on_screen, find_all_on_screen,
               find_many_on_screen, find_color_on_screen, find_in_frame, find_until,
-              find_until_with, wait_gone, wait_gone_with, diff_since_last, set_region, region
+              find_until_with, wait_gone, wait_gone_with, diff_since_last,
+              diff_since_last_detail, set_region, region
 PollOutcome<T>:Done(T), TimedOut, Cancelled
+DiffResult:字段 changed_pixels(u32)/bbox(Option<Rect>,屏幕绝对坐标)
 FinderBuilder(方法,经 Finder::builder() 得到):capture, matcher, region, build
 
 Frame, Rect, PixelFormat                        —— frame.rs
@@ -2226,10 +2231,12 @@ Template                                        —— template.rs
 Template:字段 rgb/width/height/mask;load, load_from_memory, from_rgb, from_rgba, with_mask,
          content_key, to_gray
 
-Match, Matcher, RgbMatcher                      —— matcher.rs
+Match, Matcher, RgbMatcher, NearestMatch        —— matcher.rs
 Match:字段 x(i32)/y(i32)/score(f32);center(&tpl) → (i32, i32)
 Matcher:find, find_in, find_all
-RgbMatcher:字段 tolerance(i32);new
+RgbMatcher:字段 tolerance(i32);new;nearest(&frame, &tpl) / nearest_in(&frame, &tpl, region)
+           → Option<NearestMatch>(诊断"为什么找不到",不影响正常查找)
+NearestMatch:字段 x(i32)/y(i32)/diff_ratio(f32,差异像素占比)/mean_abs_diff(f32,平均通道差)
 
 Capture, XCapCapture                            —— capture.rs
 Capture:grab, grab_into, grab_region, backend
@@ -2263,8 +2270,9 @@ Result<T> = std::result::Result<T, Error>
                   CorrMatcher::try_find / try_find_all(带明确错误;带掩码模板 → Err)
                   CorrConfig{max_image_levels, beam_width, roi_radius, min_score, parallel}
                   MatchKind::Corr / MatchKind::CorrWith(CorrConfig)
-〔tracing〕       库内部发出 target="pixhunt" 的 trace 诊断事件 + 一条 region 越界的 warn
-                  (需要你自己装 subscriber)
+〔tracing〕       库内部发出 target="pixhunt" 的 trace 诊断事件 + 用法/失败面 warn
+                  (region 越界、CorrMatcher 带掩码模板、corr 编译/匹配失败等;
+                  需要你自己装 subscriber)
 〔parallel〕      RgbMatcher 按行并行;给 corrmatch 传导 rayon 能力
 ```
 
@@ -2284,9 +2292,9 @@ pixhunt::color::find_blobs(frame, spec, region, min_area) -> Vec<ColorBlob>
 pixhunt::capture    Capture, XCapCapture
 pixhunt::color      ColorSpec, ColorBlob, FindColor, find_blobs
 pixhunt::error      Error, Result
-pixhunt::finder     Finder, FinderBuilder, CaptureKind, MatchKind
+pixhunt::finder     Finder, FinderBuilder, CaptureKind, MatchKind, PollOutcome, DiffResult
 pixhunt::frame      Frame, Rect, PixelFormat
-pixhunt::matcher    Match, Matcher, RgbMatcher
+pixhunt::matcher    Match, Matcher, RgbMatcher, NearestMatch
 pixhunt::template   Template
 ```
 
@@ -2318,7 +2326,7 @@ pixhunt::template   Template
 (开 feature `tracing` 时只有 `region` 与画面**完全**不相交才会 warn 一次 —— 部分落在
 外面属正常情况,不响。)
 
-### 12.6 仓库自带的五个示例
+### 12.6 仓库自带的七个示例
 
 | 文件 | 跑法 | 演示 |
 | --- | --- | --- |
@@ -2327,6 +2335,8 @@ pixhunt::template   Template
 | `examples/window_info.rs` | `cargo run --release --features capture-window --example window_info "Program Manager"` | PrintWindow 截窗口 + "自截自找"验证坐标 |
 | `examples/ab_prefilter.rs` | `cargo run --release --features parallel --example ab_prefilter -- 帧.png 模板.png` | 预筛改动的对拍工具:同一帧同一模板逐容差取 12 次中位,顺带打印命中坐标。只用公开 API,所以改动前后两版代码都能编 |
 | `examples/core_only.rs` | `cargo run --release --no-default-features --example core_only` | 无截屏后端用法:宿主注入帧 + 匹配核心(合成帧演示,不依赖显示器/系统库,任意机器可跑) |
+| `examples/measure_capture.rs` | `cargo run --release --features capture-dxgi,capture-gdi --example measure_capture` | 截图后端耗时测量(需 Windows 桌面会话):端到端大头是不是截图、DXGI 静态帧跳过省多少 |
+| `examples/measure_scale.rs` | `cargo run --release --example measure_scale`(加 `--features match-corr` 对比 ZNCC) | 多尺度容错实证:模板按 100%/110%/125%/150% 缩放后 Rgb/Corr 各自还能否命中、耗时多少 |
 
 ---
 
@@ -2356,7 +2366,7 @@ pixhunt::template   Template
 
 ---
 
-## 版本迁移备忘(0.5 → 0.11)
+## 版本迁移备忘(0.5 → 1.0)
 
 | 从 | 到 | 破坏性变更 |
 | --- | --- | --- |
@@ -2368,6 +2378,7 @@ pixhunt::template   Template
 | v0.8.2 | v0.9 | **一个破坏面**:xcap 由硬依赖改成可选 feature `capture-xcap`(默认开)。写 `default-features = false` 的代码从此**一个截图后端都没有**——`CaptureKind::Monitor` 会编不过,只剩匹配核心(`Frame` / `Template` / `RgbMatcher` / 颜色搜索),帧要宿主自己注入(安卓就是这个用法);不写这行的桌面用户感受不变。同版还加了 `Template::load` 的 4000 万像素上限(超限返回 `ImageError::Limits`,见 8.4.2),以及修掉了 GDI 在分辨率变化那一帧画面错位/越界的 bug |
 | v0.9 | v0.10 | **一个破坏面**:`Template` 多了两个内部预计算字段,结构体字面量构造编不过(走 `load`/`from_rgb`/`from_rgba` 的写法**不受影响**;读字段也不受影响)。行为上:`RgbMatcher` 的预筛锚点从"中心+四角"改为模板构造时算好的一组(3~12 个、按鉴别力降序、互相不同色),`with_mask` 会重算它。命中集合与顺序**逐个不变**(真匹配处永远过得了预筛,预筛只能白比、不可能误杀;整窗验证一字未改)。变的只有速度,以及大容差下"活过预筛的错候选数" |
 | v0.10 | v0.11 | **三处破坏面**:① `GdiCapture::new_primary()` 从返回 `Self`(永不失败)改为返回 `Result<Self>`——无显示会话时如实报错,不再留下尺寸 0 的残废实例;GDI 内部改用 `CreateDC("DISPLAY")` 取代语义有争议的 `GetDC(NULL)`。② `find_until` / `wait_gone` 的 `interval` 传 `Duration::ZERO` 从此直接返回 `Err`(此前是全速自旋能打满单核),要极限节奏请自己拿 `find_on_screen` 组循环。③ `CorrConfig::min_score` 默认从 `NEG_INFINITY`(不过滤)改为 `0.5`,低置信假命中被挡在门外;要旧行为显式写 `NEG_INFINITY`。另外 `WindowCapture::grab`/`grab_into` 抓取前加 `IsWindow` 前置校验,句柄失效返回明确 `Err`(纯新增,非破坏) |
+| v0.11 | v1.0 | **行为无任何变化**。编译面只有一处:`Error` / `CaptureKind` / `MatchKind` / `PollOutcome` / `PixelFormat` 五个公开枚举标记了 `#[non_exhaustive]`——跨 crate 对它们写**穷尽 `match`**(不带 `_` 分支)的代码需补一个 `_ => ...` 通配分支;构造变体、`if let`、只匹配部分变体的写法不受影响。这是为了 1.x 内新增变体不构成破坏性变更。同版新增 `RgbMatcher::nearest`/`nearest_in`(`NearestMatch` 诊断)与 `Finder::diff_since_last_detail`(`DiffResult` 带变化包围盒),均为纯新增 |
 
 ## 许可
 

@@ -2,7 +2,10 @@
 use std::fmt;
 
 /// pixhunt 的错误。
+///
+/// `#[non_exhaustive]`:1.x 内可能新增变体,跨 crate 的穷尽 `match` 需带 `_` 分支。
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// 读写模板文件等 IO 错误。
     Io(std::io::Error),
