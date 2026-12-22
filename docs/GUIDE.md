@@ -1,6 +1,7 @@
 # pixhunt 使用说明书(从零开始)
 
-> 适用版本:**pixhunt 0.11.0**(本仓库当前版本,已发布到 crates.io;上一版 0.10.0)。
+> 适用版本:**pixhunt 1.0.0**(本仓库当前版本,已发布到 crates.io;上一版 0.11.0)。
+> 1.0 起遵循 SemVer,1.x 内不破坏公开 API / feature / MSRV,详见 README 的"1.0 稳定性承诺"。
 > 读者假设:**你几乎没写过 Rust**,但你想在自己的屏幕上"找一张图在哪里",然后做点事。
 > 这份说明书覆盖**全部对外 API**、每个参数的含义、能直接复制运行的示例、以及报错怎么排查。
 
@@ -122,14 +123,14 @@ myhunter/
 
 ```toml
 [dependencies]
-pixhunt = "0.11"
+pixhunt = "1.0"
 ```
 
 想用 Windows 上更快的截图后端或更强的算法,就开对应"功能开关"(第 6 章详解):
 
 ```toml
 [dependencies]
-pixhunt = { version = "0.11", features = ["capture-dxgi", "capture-gdi", "capture-window", "match-corr", "parallel"] }
+pixhunt = { version = "1.0", features = ["capture-dxgi", "capture-gdi", "capture-window", "match-corr", "parallel"] }
 ```
 
 改完保存。**不需要手动下载**,第一次运行 `cargo run` 时 Cargo 会自动联网抓依赖。
@@ -415,7 +416,7 @@ Rust 的 `feature` 就是**编译时的可选开关**。库里写了很多代码
 ```toml
 # 永久:写进 Cargo.toml
 [dependencies]
-pixhunt = { version = "0.11", features = ["capture-dxgi", "match-corr", "parallel"] }
+pixhunt = { version = "1.0", features = ["capture-dxgi", "match-corr", "parallel"] }
 ```
 
 ```powershell
@@ -1565,7 +1566,7 @@ pixhunt **不管鼠标**,点击交给生态库 [`enigo`](https://crates.io/crate
 
 ```toml
 [dependencies]
-pixhunt = { version = "0.11", features = ["capture-dxgi"] }
+pixhunt = { version = "1.0", features = ["capture-dxgi"] }
 enigo = "0.6"
 ```
 
@@ -1729,7 +1730,7 @@ if let Some(b) = blobs.first() {
 
 ```toml
 [dependencies]
-pixhunt = { version = "0.11", features = ["tracing"] }
+pixhunt = { version = "1.0", features = ["tracing"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
@@ -1798,6 +1799,50 @@ mod tests {
 
 > 只要实现了 `Capture::grab`,你就能造任意"假画面"来测自己的逻辑,
 > 完全不需要真屏幕——本库自己的测试就是这么写的。
+
+---
+
+### 9.10 没有屏幕的平台(Android / iOS / 自定义画面源)
+
+桌面版靠 `Capture` 后端截图;但 Android、iOS 或你自己的画面源没有这套 API。
+这时用 `default-features = false` 把 xcap(及其系统库依赖)整个剔掉,只剩匹配核心:
+
+```toml
+[dependencies]
+pixhunt = { version = "1.0", default-features = false }
+```
+
+画面由宿主负责抓取(Android 用 MediaProjection、iOS 用 AVFoundation、也可以是
+解码后的图片或帧缓冲),按下面三步喂进来:
+
+```rust,ignore
+use pixhunt::{Frame, Matcher, RgbMatcher, Template};
+
+let tpl = Template::load("tmpl.png")?;    // 模板:每像素 3 字节 RGB
+let matcher = RgbMatcher::new(25);
+
+// ① 宿主抓一帧像素。RGBA 用 rgba8,BGRA 用 bgra8;
+//    每像素 4 字节、行无填充(stride = width*4)。
+let frame = Frame::rgba8(w, h, host_pixels);
+
+// ② 直接调 Matcher,不需要 Finder / CaptureKind。
+if let Some(m) = matcher.find(&frame, &tpl) {
+    // ③ m.x / m.y 是帧内像素坐标。换算到屏幕 / View 坐标由你按倍率处理。
+    println!("命中 ({}, {})", m.x, m.y);
+}
+```
+
+要点:
+
+- **通道序**:`Frame::rgba8` / `bgra8` 都行,匹配器按 `Frame::format` 自动映射,
+  不必先转成 RGB;模板才是固定 RGB(走 `load` / `from_rgb` / `from_rgba`)。
+- **坐标口径**:返回的是**注入帧内**的像素坐标,不是屏幕坐标。MediaProjection
+  拿到的物理像素要换算到 View 的 dp 时,由调用方按设备倍率处理。
+- **缓冲复用**:`Frame::prepare_rgba` / `prepare_bgra` 可复用缓冲,热路径逐帧抓图
+  不必每帧重新分配。
+- **完整例子**:`examples/core_only.rs` 用合成帧演示了整帧查找 + 区域查找,
+  `cargo run --release --no-default-features --example core_only` 任意机器可跑。
+  CI 也对 Android(aarch64 / x86_64)做交叉 check,保证这条路径不依赖桌面系统库。
 
 ---
 
@@ -2015,7 +2060,7 @@ cargo build --all-features
 能过就说明是 feature。把需要的写进 `Cargo.toml`:
 
 ```toml
-pixhunt = { version = "0.11", features = ["capture-dxgi", "match-corr"] }
+pixhunt = { version = "1.0", features = ["capture-dxgi", "match-corr"] }
 ```
 
 另一种典型:`error: expected 2 arguments` / 找不到 `Window` 变体 —— `CaptureKind::Window(..)`
@@ -2273,7 +2318,7 @@ pixhunt::template   Template
 (开 feature `tracing` 时只有 `region` 与画面**完全**不相交才会 warn 一次 —— 部分落在
 外面属正常情况,不响。)
 
-### 12.6 仓库自带的四个示例
+### 12.6 仓库自带的五个示例
 
 | 文件 | 跑法 | 演示 |
 | --- | --- | --- |
@@ -2281,6 +2326,7 @@ pixhunt::template   Template
 | `examples/wait_and_click.rs` | `cargo run --release --features capture-gdi --example wait_and_click -- path\to\button.png` | 找到后用 enigo 点中心(含 `capture_from` 挂错误源) |
 | `examples/window_info.rs` | `cargo run --release --features capture-window --example window_info "Program Manager"` | PrintWindow 截窗口 + "自截自找"验证坐标 |
 | `examples/ab_prefilter.rs` | `cargo run --release --features parallel --example ab_prefilter -- 帧.png 模板.png` | 预筛改动的对拍工具:同一帧同一模板逐容差取 12 次中位,顺带打印命中坐标。只用公开 API,所以改动前后两版代码都能编 |
+| `examples/core_only.rs` | `cargo run --release --no-default-features --example core_only` | 无截屏后端用法:宿主注入帧 + 匹配核心(合成帧演示,不依赖显示器/系统库,任意机器可跑) |
 
 ---
 
