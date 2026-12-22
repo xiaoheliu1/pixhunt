@@ -4,9 +4,14 @@
 //! 运行(需 Windows + 桌面会话):
 //!   cargo run --release --features capture-dxgi,capture-gdi --example measure_capture
 
+// 只有 Windows 且至少开启一个被测后端时 measure 才会被调用;一并门控函数与 import,
+// 避免默认 feature / 非 Windows 下 clippy --all-targets -D warnings 报 dead_code。
+#[cfg(all(windows, any(feature = "capture-dxgi", feature = "capture-gdi")))]
 use pixhunt::{CaptureKind, Finder, Template};
+#[cfg(all(windows, any(feature = "capture-dxgi", feature = "capture-gdi")))]
 use std::time::Instant;
 
+#[cfg(all(windows, any(feature = "capture-dxgi", feature = "capture-gdi")))]
 fn measure(kind: CaptureKind, name: &str) {
     let tpl = Template::from_rgb(vec![0u8; 8 * 8 * 3], 8, 8);
     let mut finder = match Finder::builder().capture(kind).build() {
