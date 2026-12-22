@@ -224,6 +224,12 @@ for b in red_lights {
 // 也可离线对任意帧用:pixhunt::color::find_blobs(&frame, &spec, region, min_area)
 ```
 
+**`find` 落空时想知道"最接近哪里、差多少"**:`RgbMatcher::nearest(&frame, &tpl)`
+(及区域版 `nearest_in`)即使一处都不命中,也返回最接近位置、`diff_ratio`(差异像素
+占比)与 `mean_abs_diff`(平均通道色差)。`diff_ratio` 很小 → 调大 `tolerance` 多半能
+命中;很大且色差也大 → 优先怀疑 DPI 缩放或模板截错内容。它用锚点粗筛 + 精算前 32
+个候选,是诊断用的近似最近、比 `find` 慢,别放进每帧轮询。详见 GUIDE 11.1。
+
 开 `tracing` feature 后,pixhunt 在 `pixhunt` target 下输出 trace 级事件:
 后端名、截图耗时、静态帧缓存是否命中、扫描结果等——"为什么找不到"先看日志:
 

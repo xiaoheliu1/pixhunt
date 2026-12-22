@@ -1949,6 +1949,31 @@ cargo bench --features parallel      # 看并行效果
 终极手段:先 `capture.grab()` 存一帧,把命中区域画出来或直接对这帧调
 `find_in_frame` —— 排除"截图内容不对"和"算法找不到"两类问题。
 
+**让库告诉你"最接近哪里、差多少"**:`find` 找不到时什么都不说,而 `RgbMatcher::nearest`
+即使一处都不命中,也会给出最接近的位置和差异程度,帮你判断上面哪一条是元凶:
+
+```rust
+use pixhunt::{Capture, Template, XCapCapture, RgbMatcher};
+let tpl = Template::load("button.png")?;
+// nearest 是 RgbMatcher 的诊断方法,不经过 Finder;自己抓一帧直接调:
+let mut cap = XCapCapture::primary()?;          // 换成你实际用的后端
+let frame = cap.grab()?;
+if let Some(n) = RgbMatcher::new(0).nearest(&frame, &tpl) {
+    println!("最接近 ({}, {}):差异像素 {:.0}%,平均色差 {:.1}",
+             n.x, n.y, n.diff_ratio * 100.0, n.mean_abs_diff);
+}
+```
+
+怎么读这三个数:
+- `diff_ratio` 很小(几个百分点)却没命中 → 轻微偏色/压缩噪声,把 `tolerance` 从 25
+  往上调多半就能命中;
+- `diff_ratio` 很大、`mean_abs_diff` 也大 → 位置和内容根本对不上,优先怀疑缩放
+  (第 2 条)或模板截错;
+- 位置对、但差一点点 → 模板多裁了一圈边框,或界面有动效。
+
+`nearest` 是诊断用的近似最近(锚点粗筛 + 精算前 32 个候选),比 `find` 慢,别放进
+每帧轮询的热路径。
+
 ### 11.2 编译错误:`no variant named 'Dxgi'` / `unresolved import 'pixhunt::CorrMatcher'`
 
 99% 是 **feature 没开**。对照第 6.2 节的表:
