@@ -19,6 +19,21 @@ pub struct Match {
     pub score: f32,
 }
 
+/// 诊断结果:整帧里与模板"最接近"的位置,用来排查"为什么找不到"(见
+/// [`RgbMatcher::nearest`])。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NearestMatch {
+    /// 最接近位置的左上角(绝对坐标,与 [`Match`] 同口径)。
+    pub x: i32,
+    pub y: i32,
+    /// 差异像素占比:可见像素中至少一通道超出容差的比例,`0.0` = 完全一致(即
+    /// `find` 会命中),`1.0` = 全不一致。
+    pub diff_ratio: f32,
+    /// 可见像素的平均通道绝对差(0..255)。补充 `diff_ratio`:同样是"差一半像素",
+    /// 轻微偏色和完全错图的色差值差很远。
+    pub mean_abs_diff: f32,
+}
+
 impl Match {
     /// 以 `tpl` 的尺寸折算出**模板中心**坐标(整数除法,与
     /// [`Finder::find_center_on_screen`](crate::Finder::find_center_on_screen) 同口径)。
@@ -131,6 +146,93 @@ impl RgbMatcher {
         RgbMatcher {
             tolerance: tolerance.max(0),
         }
+    }
+
+    /// 诊断:整帧里找与模板**最接近**的位置,即使没有一处能真正命中。
+    ///
+    /// `find` 只回答"有没有一个位置每个像素都在容差内",找不到时不给任何线索。
+    /// 本方法回答"最接近的是哪里、差多少",用来区分几类常见失败:
+    /// - `diff_ratio` 很小但没到 0 → 轻微偏色 / 压缩噪声,调大 [`RgbMatcher::new`]
+    ///   的 `tolerance` 可能就够了;
+    /// - `diff_ratio` 很大、`mean_abs_diff` 也大 → 模板与画面根本不是同一处,
+    ///   多半是 DPI 缩放(100% 截图 vs 125% 屏幕)或模板截错了内容;
+    /// - 位置对但差一点点 → 模板多裁了一圈边框,或屏幕内容有动态变化。
+    ///
+    /// # 性能与口径
+    /// 全帧逐位置精算是 O(窗口像素 × 候选位置),1080p 上慢到不可接受。这里用
+    /// 与 `find` 相同的锚点做两阶段:先按锚点通道差之和筛出最小的 32 个候选,
+    /// 再只对这 32 个做精确统计。因此返回的是**近似最近**——锚点鉴别力足够时
+    /// 与全局最优一致,但极端画面(整屏近似重复纹理)可能给出并列候选中的任意一个。
+    /// 这是诊断入口,不在匹配热路径上。
+    ///
+    /// 掩码像素不计入统计(与 `verify` 同口径)。模板或区域放不下时返回 `None`。
+    ///
+    /// ```
+    /// use pixhunt::{Frame, RgbMatcher, Template};
+    /// // 帧里放一个比模板略暗的块:find 落空,nearest 仍指出位置与色差。
+    /// let (w, h) = (32usize, 32usize);
+    /// let mut px = vec![20u8; w * h * 4];
+    /// for y in 4..12 { for x in 6..14 {
+    ///     let i = (y * w + x) * 4;
+    ///     px[i] = 120; px[i + 1] = 120; px[i + 2] = 120;
+    /// }} // BGRA
+    /// let frame = Frame::bgra8(w, h, px);
+    /// let tpl = Template::from_rgb(vec![128u8; 8 * 8 * 3], 8, 8);
+    /// let m = RgbMatcher::new(0);
+    /// let n = m.nearest(&frame, &tpl).unwrap();
+    /// assert_eq!((n.x, n.y), (6, 4));
+    /// assert!(n.mean_abs_diff > 0.0 && n.mean_abs_diff < 20.0);
+    /// ```
+    pub fn nearest(&self, frame: &Frame, tpl: &Template) -> Option<NearestMatch> {
+        let s = Scan::new(frame, tpl, self.tolerance, frame.full_rect())?;
+        self.nearest_from_scan(&s)
+    }
+
+    /// 同 [`RgbMatcher::nearest`],但只在 `region` 内找(坐标为绝对坐标)。
+    pub fn nearest_in(&self, frame: &Frame, tpl: &Template, region: Rect) -> Option<NearestMatch> {
+        let s = Scan::new(frame, tpl, self.tolerance, region)?;
+        self.nearest_from_scan(&s)
+    }
+
+    fn nearest_from_scan(&self, s: &Scan<'_>) -> Option<NearestMatch> {
+        use std::collections::BinaryHeap;
+        // 大根堆存 (锚点分, y, x):堆顶是"当前 32 个里最不像的",新候选更不像就丢弃。
+        // 元组 Ord 先比分再比 y/x,平局时保留坐标靠前的(与 find 的 (y,x) 序一致)。
+        const TOP: usize = 32;
+        let mut heap: BinaryHeap<(i64, usize, usize)> = BinaryHeap::with_capacity(TOP);
+        for y in s.y_lo..s.y_hi {
+            for x in s.x_lo..s.x_hi {
+                let score = s.anchor_score(y, x);
+                if heap.len() < TOP {
+                    heap.push((score, y, x));
+                } else if score < heap.peek().map_or(i64::MAX, |t| t.0) {
+                    heap.pop();
+                    heap.push((score, y, x));
+                }
+            }
+        }
+        // 对候选做精确统计,取 (diff_ratio, mean_abs_diff) 字典序最小;平局按 (y,x)。
+        let mut best: Option<NearestMatch> = None;
+        for (_, y, x) in heap {
+            let (diff_ratio, mean_abs_diff) = s.diff_stats(y, x);
+            let this = NearestMatch {
+                x: x as i32,
+                y: y as i32,
+                diff_ratio,
+                mean_abs_diff,
+            };
+            let better = match best {
+                None => true,
+                Some(ref b) => {
+                    (this.diff_ratio, this.mean_abs_diff, this.y, this.x)
+                        < (b.diff_ratio, b.mean_abs_diff, b.y, b.x)
+                }
+            };
+            if better {
+                best = Some(this);
+            }
+        }
+        best
     }
 }
 
@@ -640,6 +742,69 @@ impl<'a> Scan<'a> {
             }
         }
         true
+    }
+
+    /// 锚点的通道绝对差之和(越小越像),供 `nearest` 的第一阶段粗筛。
+    ///
+    /// 与 `anchor_ok` 用同一批锚点、同一套偏移:后者问"是否全在容差内",这里量
+    /// "离容差内还差多少"。只在诊断路径调用,不在匹配热路径上。
+    fn anchor_score(&self, y0: usize, x0: usize) -> i64 {
+        let (ro, go, bo) = self.off;
+        let mut sum = 0i64;
+        for s in self.anchors {
+            let p = (y0 + s.sy) * self.sw4 + s.sx * 4 + x0 * 4;
+            sum += (self.px[p + ro] as i32 - s.r).abs() as i64;
+            sum += (self.px[p + go] as i32 - s.g).abs() as i64;
+            sum += (self.px[p + bo] as i32 - s.b).abs() as i64;
+        }
+        sum
+    }
+
+    /// 该位置相对模板的精确统计:`(差异像素占比, 平均通道绝对差)`。
+    ///
+    /// "差异像素"= 可见像素里至少一通道超出容差。占比 0.0 即 `find` 会命中。
+    /// 掩码跳过的像素不计入分母,与 `verify` 的口径一致。
+    fn diff_stats(&self, y0: usize, x0: usize) -> (f32, f32) {
+        let (ro, go, bo) = self.off;
+        let w4 = self.tw * 4;
+        let mut diff_px = 0usize;
+        let mut total = 0usize;
+        let mut sum_abs = 0i64;
+        for ty in 0..self.th {
+            let sy = (y0 + ty) * self.sw4 + x0 * 4;
+            let srow = &self.px[sy..sy + w4];
+            let ti = ty * self.tw3;
+            let trow = &self.tpl[ti..ti + self.tw3];
+            let mut si = 0usize;
+            let mut tj = 0usize;
+            for tx in 0..self.tw {
+                if let Some(m) = self.mask {
+                    if !m[ty * self.tw + tx] {
+                        si += 4;
+                        tj += 3;
+                        continue;
+                    }
+                }
+                let dr = (srow[si + ro] as i32 - trow[tj] as i32).abs();
+                let dg = (srow[si + go] as i32 - trow[tj + 1] as i32).abs();
+                let db = (srow[si + bo] as i32 - trow[tj + 2] as i32).abs();
+                if dr > self.thr || dg > self.thr || db > self.thr {
+                    diff_px += 1;
+                }
+                sum_abs += dr as i64 + dg as i64 + db as i64;
+                total += 1;
+                si += 4;
+                tj += 3;
+            }
+        }
+        if total == 0 {
+            // 模板被全掩:没有可见像素可比,视为"无差异"。
+            return (0.0, 0.0);
+        }
+        (
+            diff_px as f32 / total as f32,
+            sum_abs as f32 / (total as f32 * 3.0),
+        )
     }
 }
 
@@ -1465,5 +1630,100 @@ mod tests {
             t.rgb[0] as i32,
             frame.pixels[(m.y as usize * w + m.x as usize) * 4] as i32
         );
+    }
+
+    // ---- nearest 诊断 API ----
+
+    /// 完全命中时 nearest 应给出同一位置、diff_ratio=0、色差=0。
+    #[test]
+    fn nearest_perfect_match_has_zero_diff() {
+        let (w, h) = (64usize, 64usize);
+        let mut px = gradient(w, h);
+        let tpl = paste_block(&mut px, w, h, 20, 15, 8, [255, 0, 255]);
+        let frame = Frame::rgba8(w, h, px);
+        let t = Template::from_rgb(tpl, 8, 8);
+        let n = RgbMatcher::new(0).nearest(&frame, &t).expect("应有候选");
+        assert_eq!((n.x, n.y), (20, 15));
+        assert_eq!(n.diff_ratio, 0.0);
+        assert_eq!(n.mean_abs_diff, 0.0);
+    }
+
+    /// 轻微偏色:find 落空,nearest 仍指出正确位置,且色差量级合理。
+    #[test]
+    fn nearest_locates_slightly_shifted_color() {
+        let (w, h) = (64usize, 64usize);
+        let mut px = gradient(w, h);
+        // 模板取 (20,15) 的纯块 128,帧里同处画成 132(偏 +4)。
+        let tpl = paste_block(&mut px, w, h, 20, 15, 8, [128, 128, 128]);
+        for y in 15..23 {
+            for x in 20..28 {
+                let i = (y * w + x) * 4;
+                px[i] = 132;
+                px[i + 1] = 132;
+                px[i + 2] = 132;
+            }
+        }
+        let frame = Frame::rgba8(w, h, px);
+        let t = Template::from_rgb(tpl, 8, 8);
+        let m = RgbMatcher::new(0);
+        assert!(m.find(&frame, &t).is_none(), "差 4 应落空(容差 0)");
+        let n = m.nearest(&frame, &t).expect("应有候选");
+        assert_eq!((n.x, n.y), (20, 15), "位置应仍指向偏色块");
+        assert!(
+            (n.mean_abs_diff - 4.0).abs() < 0.5,
+            "平均色差应约 4,实际 {}",
+            n.mean_abs_diff
+        );
+        // 容差 4 时应能命中,nearest 的 diff_ratio 也归零。
+        let m4 = RgbMatcher::new(4);
+        assert!(m4.find(&frame, &t).is_some());
+        assert_eq!(m4.nearest(&frame, &t).unwrap().diff_ratio, 0.0);
+    }
+
+    /// 完全无关的画面:nearest 给出某个位置但 diff_ratio 高,提示"找错内容/DPI"。
+    #[test]
+    fn nearest_reports_high_diff_for_unrelated_template() {
+        let (w, h) = (48usize, 48usize);
+        let frame = Frame::rgba8(w, h, gradient(w, h));
+        // 一个渐变帧里根本不存在的亮青色块。
+        let tpl = vec![200u8, 250, 250, 200, 250, 250, 200, 250, 250];
+        let t = Template::from_rgb(tpl, 3, 1);
+        let n = RgbMatcher::new(0).nearest(&frame, &t).expect("应有候选");
+        assert!(
+            n.diff_ratio > 0.9,
+            "无关模板的差异占比应很高,实际 {}",
+            n.diff_ratio
+        );
+    }
+
+    /// region 限制只在子区域内找。
+    #[test]
+    fn nearest_in_respects_region() {
+        let (w, h) = (64usize, 64usize);
+        let mut px = gradient(w, h);
+        let tpl = paste_block(&mut px, w, h, 40, 40, 8, [255, 0, 255]);
+        let frame = Frame::rgba8(w, h, px);
+        let t = Template::from_rgb(tpl, 8, 8);
+        let m = RgbMatcher::new(0);
+        // 只看左上角:命中块在 (40,40),子区域里没有 → diff_ratio 高。
+        let n = m
+            .nearest_in(&frame, &t, Rect::new(0, 0, 16, 16))
+            .expect("应有候选");
+        assert!(n.diff_ratio > 0.5);
+        assert!(n.x < 16 && n.y < 16, "结果应落在指定区域内");
+        // 框住命中块 → diff_ratio 归零。
+        let n2 = m
+            .nearest_in(&frame, &t, Rect::new(36, 36, 16, 16))
+            .expect("应有候选");
+        assert_eq!(n2.diff_ratio, 0.0);
+        assert_eq!((n2.x, n2.y), (40, 40));
+    }
+
+    /// 模板放不下时返回 None。
+    #[test]
+    fn nearest_returns_none_when_template_does_not_fit() {
+        let frame = Frame::rgba8(8, 8, gradient(8, 8));
+        let t = Template::from_rgb(vec![0u8; 32 * 32 * 3], 32, 32);
+        assert!(RgbMatcher::new(0).nearest(&frame, &t).is_none());
     }
 }
