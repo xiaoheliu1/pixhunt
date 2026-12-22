@@ -195,7 +195,7 @@ impl CorrMatcher {
     }
 
     /// 带明确错误的多结果查找入口:语义与 [`Matcher::find_all`] 相同,但模板带掩码时
-    /// 返回 [`Error`] 而不是静默返回空/错结果。
+    /// 返回 [`Error`] 而不是静默返回空/错结果。受 topk 精度约束,最多返回 2 个结果。
     pub fn try_find_all(
         &self,
         frame: &Frame,
@@ -228,11 +228,23 @@ impl CorrMatcher {
         })
     }
 
-    /// 多结果匹配:借 corrmatch 的 `match_image_topk` 一次拿到多个候选,再按 pixhunt
-    /// 的契约做"最终分数门槛 + 模板尺寸非重叠抑制 + (y,x) 升序"后处理。
+    /// 多结果匹配:借 corrmatch 的 `match_image_topk` 拿到候选,再按 pixhunt 的契约
+    /// 做"最终分数门槛 + 模板尺寸非重叠抑制 + `(y,x)` 升序"后处理。
     ///
-    /// corrmatch 自带的 NMS 用的是固定 `nms_radius`(6px),与 pixhunt "x 相差小于模板
-    /// 宽度且 y 相差小于模板高度算同一个"的口径不同,所以这里自己做一遍抑制。
+    /// # k 的上限为什么是 2
+    /// corrmatch 的 `match_image_topk(k)` 在 k>1 时会走内部的 `cfg_for_topk`,把
+    /// `beam_width` 从 8 拉到 k、`per_angle_topk` 拉到 k×8。实测(512x512 合成帧、
+    /// 两处完全相同的 32x32 目标):k=2 时两者都得满分 1.0、坐标精确;而 k=64 时
+    /// 返回的是 4 个分数 0.6 左右的假峰,两个真目标全漏 —— 上游的粗筛参数被拉大
+    /// 后精修质量显著下降。因此这里把 k 钉在 2,宁可少返回也不要假峰:
+    ///
+    /// - `max = 1 / 2`(判"命中是否唯一"的常见用法):k=2 足够,能真正数出两处;
+    /// - `max = 0` 或 `max > 2`:受 topk 精度约束,最多只返回 2 个 —— ZNCC 本就不
+    ///   适合"找几十个",噪声帧上到处都是伪峰,这正是 `min_score` 默认 0.5 的原因。
+    ///
+    /// 也试过"迭代 `match_image` + 屏蔽命中区域"想绕开 topk,但任何形式的图像内
+    /// 屏蔽(涂 0 / 填均值 / 翻转)都会经金字塔归一化污染整幅图,导致远处的真目标
+    /// 分数掉到阈值以下 —— 单结果 `find` 的精度优势无法在迭代中保持。
     fn find_all_core(&self, frame: &Frame, tpl: &Template, region: Rect, max: usize) -> Vec<Match> {
         if self.ensure_compiled(tpl).is_none() {
             return Vec::new();
@@ -240,9 +252,9 @@ impl CorrMatcher {
         let r = frame.clamp(region);
         let sub = frame.crop(r);
         sub.to_gray_into(&mut self.gray.borrow_mut());
-        // `max == 0` 表示不限,但 topk 必须给个具体 k:取一个足够大的上限,避免
-        // 平坦画面上把候选全收进来(那既没意义又拖慢)。
-        let k = if max == 0 { 64 } else { max };
+        // topk 精度只在 k<=2 时有保证(见上文),max 再大也只取 2 个候选。
+        // max=0 表示不限,同样按 2 处理(不能用 clamp(1,2):0 会被夹成 1)。
+        let k = if max == 0 { 2 } else { max.min(2) };
         let cache = self.cache.borrow();
         let gray = self.gray.borrow();
         let view = match ImageView::from_slice(&gray, sub.width, sub.height) {
@@ -508,21 +520,48 @@ mod tests {
         let frame = Frame::rgba8(w, h, px);
         let t = Template::from_rgb(rgb, 32, 32);
         let m = CorrMatcher::new();
-        let hits = m.find_all(&frame, &t, frame.full_rect(), 0);
-        assert!(hits.len() >= 2, "应找到至少两处,实际 {} 个", hits.len());
-        // 按 (y,x) 升序,且彼此不重叠(模板 32x32)。
-        for pair in hits.windows(2) {
+        // 唯一性守卫:两处完全相同的目标,max=2 必须报 2 个(不是 1 个)。
+        // 回归:旧实现 max=2 时 k=2 正确,但 max=0 时 k=64 会退化成假峰;
+        // 这里同时钉住坐标与分数,防止只断言 len 而放过"4 个 0.6 分假峰"的伪命中。
+        let guard = m.find_all(&frame, &t, frame.full_rect(), 2);
+        assert_eq!(guard.len(), 2, "max=2 守卫应报出两处,实际 {:?}", guard);
+        // 精修有 subpixel 舍入,给 1px 容差。
+        assert!(
+            (guard[0].x - 100).abs() <= 1 && (guard[0].y - 80).abs() <= 1,
+            "第一处坐标: {:?}",
+            guard[0]
+        );
+        assert!(
+            (guard[1].x - 350).abs() <= 1 && (guard[1].y - 300).abs() <= 1,
+            "第二处坐标: {:?}",
+            guard[1]
+        );
+        assert!(
+            guard[0].score >= 0.95 && guard[1].score >= 0.95,
+            "真命中应接近满分: {:?}",
+            guard
+        );
+        // (y,x) 升序 + 不重叠(模板 32x32)。
+        for pair in guard.windows(2) {
             assert!(
                 (pair[0].y, pair[0].x) <= (pair[1].y, pair[1].x),
                 "结果应按 (y,x) 升序: {:?}",
-                hits
+                guard
             );
             assert!(
                 (pair[0].x - pair[1].x).abs() >= 32 || (pair[0].y - pair[1].y).abs() >= 32,
                 "结果不应重叠: {:?}",
-                hits
+                guard
             );
         }
+        // max=0 受 topk 精度上限(k<=2)约束,最多 2 个,且仍须是真目标。
+        let all = m.find_all(&frame, &t, frame.full_rect(), 0);
+        assert_eq!(all.len(), 2, "max=0 也应报出这两处真目标,实际 {:?}", all);
+        assert!(
+            all.iter().all(|h| h.score >= 0.95),
+            "不应混入低分假峰: {:?}",
+            all
+        );
         // max 上限生效。
         let limited = m.find_all(&frame, &t, frame.full_rect(), 1);
         assert_eq!(limited.len(), 1);
