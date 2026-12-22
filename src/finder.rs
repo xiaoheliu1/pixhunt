@@ -25,6 +25,17 @@ use crate::Error;
 #[cfg(feature = "match-corr")]
 use crate::matcher_corr::{CorrConfig, CorrMatcher};
 
+/// [`Finder::diff_since_last_detail`] 的返回结果:变化像素数 + 变化区域的包围盒。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffResult {
+    /// 颜色有差异的像素数;语义与 [`Finder::diff_since_last`] 的返回值完全一致。
+    pub changed_pixels: u32,
+    /// 变化像素的最小包围盒,**屏幕绝对坐标**,可直接喂给 [`Finder::set_region`]
+    /// 或 `find_*` 的 region 参数做"只搜变化部分"。完全没有变化时是 `None`;
+    /// 无基线 / 布局变化时保守为整个受检区域。
+    pub bbox: Option<Rect>,
+}
+
 /// 可选的截图后端。
 pub enum CaptureKind {
     /// 跨平台保底(基于 `xcap` 库,输出 RGBA;只绑主显示器)。需 feature `capture-xcap`。
@@ -542,6 +553,23 @@ impl Finder {
     /// 成本:为供下次对比,这里会保留**当前整帧**的一份副本(1080p 约 8 MB),
     /// 属于"每调用一次拷一份"的量级,不适合 60 fps 级高频轮询。
     pub fn diff_since_last(&mut self, rect: Rect) -> Result<u32> {
+        Ok(self.diff_since_last_detail(rect)?.changed_pixels)
+    }
+
+    /// 上面 [`Finder::diff_since_last`] 的详细版:在同一趟扫描里除了变化像素数,
+    /// 还给出**变化区域的包围盒**([`DiffResult::bbox`],屏幕绝对坐标)。
+    ///
+    /// 用途:"哪里变了?"——把返回的 `bbox` 直接传给 [`Finder::set_region`],下一次
+    /// `find_*` 就只搜变化部分(比如只在变化的那块区域找图标)。完全没有变化时
+    /// `bbox` 是 `None`,可直接当作"无需重搜"的信号。
+    ///
+    /// 与 [`Finder::diff_since_last`] 完全共用抓帧、坐标换算、布局变化判定与基线
+    /// 更新逻辑,只是多记录 4 个 min/max 下标(常数开销),**不会抓两次帧**。两者
+    /// 会互相更新同一份基线,交替调用也安全。
+    ///
+    /// `rect` 的坐路口径、布局变化时的保守行为、成本都与 [`Finder::diff_since_last`]
+    /// 一致。
+    pub fn diff_since_last_detail(&mut self, rect: Rect) -> Result<DiffResult> {
         let (_, origin) = self.grab_scoped()?;
         // `rect` 是屏幕绝对坐标,而区域直抓产出的帧以 `region` 左上角为原点(见
         // [`Capture::grab_region`] 的契约)。不先减掉帧原点就 `clamp`,任何 x/y 非 0 的
@@ -554,7 +582,9 @@ impl Finder {
             hit.width,
             hit.height,
         );
-        let count = match self.prev_frame.as_ref() {
+        // 帧内坐标 → 屏幕绝对坐标的偏移。注意与 r 的计算同一口径(origin 负值按 0)。
+        let (ox, oy) = (origin.0.max(0) as usize, origin.1.max(0) as usize);
+        let (count, bbox) = match self.prev_frame.as_ref() {
             // 两帧布局一致(尺寸 + 像素格式)时,下标才对应同一个屏幕位置,可逐像素比。
             Some(prev)
                 if prev.width == self.frame.width
@@ -566,6 +596,9 @@ impl Finder {
                 let sw4 = self.frame.width * 4;
                 let pw4 = prev.width * 4;
                 let mut diff = 0u32;
+                // 变化像素的帧内 min/max 包围盒。diff>0 时必被写入过,初值安全。
+                let (mut min_x, mut min_y) = (usize::MAX, usize::MAX);
+                let (mut max_x, mut max_y) = (0usize, 0usize);
                 for y in r.y..r.y + r.height {
                     for x in r.x..r.x + r.width {
                         let ci = y * sw4 + x * 4;
@@ -575,15 +608,34 @@ impl Finder {
                             || self.frame.pixels[ci + bo] != prev.pixels[pi + pbo]
                         {
                             diff += 1;
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x);
+                            max_y = max_y.max(y);
                         }
                     }
                 }
-                diff
+                let bbox = if diff == 0 {
+                    None
+                } else {
+                    Some(Rect::new(
+                        min_x + ox,
+                        min_y + oy,
+                        max_x - min_x + 1,
+                        max_y - min_y + 1,
+                    ))
+                };
+                (diff, bbox)
             }
             // 无基线,或布局变了(切换过 region、分辨率改变、换了后端):`r` 是按
             // 当前帧裁剪的,拿它去索引更小的上一帧会越界 panic,同下标也不再指向
             // 同一屏幕位置。保守视为"区域内全部像素都变化",并把当前帧立为新基线。
-            _ => (r.width * r.height) as u32,
+            _ => {
+                let count = (r.width * r.height) as u32;
+                // 整片都变:bbox 就是受检的屏幕绝对区域本身(即 hit)。
+                let bbox = if count == 0 { None } else { Some(hit) };
+                (count, bbox)
+            }
         };
         // 当前帧变为下次比较的基线
         // 基线就地更新:缓冲等长时复用上一帧那个 Vec,避免每帧重新分配整帧
@@ -597,7 +649,10 @@ impl Finder {
             }
             _ => self.prev_frame = Some(self.frame.clone()),
         }
-        Ok(count)
+        Ok(DiffResult {
+            changed_pixels: count,
+            bbox,
+        })
     }
 
     /// 当前限定区域(若有)。
@@ -1559,6 +1614,126 @@ mod tests {
         let _ = f.diff_since_last(Rect::new(0, 0, 32, 32)).unwrap();
         let d = f.diff_since_last(Rect::new(0, 0, 32, 32)).unwrap();
         assert!(d > 0, "两帧不同应检出变化,got {}", d);
+    }
+
+    /// 每次 grab 输出一帧:在 `blocks` 指定的每块矩形里填 value,其余为背景。
+    /// 序列耗尽后重复最后一帧,便于构造"基线 + 变化"两帧场景。
+    struct BlockScript {
+        frames: Vec<(u8, Vec<Rect>)>,
+        n: usize,
+    }
+    impl Capture for BlockScript {
+        fn grab(&mut self) -> Result<Frame> {
+            let (value, blocks) = &self.frames[self.n.min(self.frames.len() - 1)];
+            self.n += 1;
+            let mut px = vec![0u8; W * H * 4];
+            for b in blocks {
+                for y in b.y..b.y + b.height {
+                    for x in b.x..b.x + b.width {
+                        let i = (y * W + x) * 4;
+                        px[i] = *value;
+                        px[i + 3] = 255;
+                    }
+                }
+            }
+            Ok(Frame::bgra8(W, H, px))
+        }
+    }
+
+    #[test]
+    fn diff_detail_bbox_matches_changed_block() {
+        // 基线全黑;第二帧只在 (5,6) 放 3x2 的块 → bbox 应精确等于该块。
+        let mut f = Finder::new(
+            Box::new(BlockScript {
+                frames: vec![(1, vec![]), (9, vec![Rect::new(5, 6, 3, 2)])],
+                n: 0,
+            }),
+            Box::new(RgbMatcher::new(0)),
+        );
+        let first = f.diff_since_last_detail(Rect::new(0, 0, W, H)).unwrap();
+        assert_eq!(first.changed_pixels, (W * H) as u32);
+        assert_eq!(
+            first.bbox,
+            Some(Rect::new(0, 0, W, H)),
+            "无基线应保守报整片"
+        );
+
+        let second = f.diff_since_last_detail(Rect::new(0, 0, W, H)).unwrap();
+        assert_eq!(second.changed_pixels, 6);
+        assert_eq!(second.bbox, Some(Rect::new(5, 6, 3, 2)));
+    }
+
+    #[test]
+    fn diff_detail_no_change_gives_none_bbox() {
+        let mut f = Finder::new(
+            Box::new(BlockScript {
+                frames: vec![(7, vec![Rect::new(4, 4, 5, 5)])],
+                n: 0,
+            }),
+            Box::new(RgbMatcher::new(0)),
+        );
+        let _ = f.diff_since_last_detail(Rect::new(0, 0, W, H)).unwrap();
+        let d = f.diff_since_last_detail(Rect::new(0, 0, W, H)).unwrap();
+        assert_eq!(d.changed_pixels, 0);
+        assert_eq!(d.bbox, None, "无变化时 bbox 必须是 None");
+    }
+
+    #[test]
+    fn diff_detail_bbox_is_union_of_separate_blocks() {
+        // 两处相距很远的块都变了 → bbox 是能包住两者的最小矩形。
+        let mut f = Finder::new(
+            Box::new(BlockScript {
+                frames: vec![
+                    (1, vec![]),
+                    (9, vec![Rect::new(2, 3, 2, 2), Rect::new(20, 25, 3, 4)]),
+                ],
+                n: 0,
+            }),
+            Box::new(RgbMatcher::new(0)),
+        );
+        let _ = f.diff_since_last_detail(Rect::new(0, 0, W, H)).unwrap();
+        let d = f.diff_since_last_detail(Rect::new(0, 0, W, H)).unwrap();
+        assert_eq!(d.changed_pixels, 16);
+        assert_eq!(d.bbox, Some(Rect::new(2, 3, 21, 26)));
+    }
+
+    #[test]
+    fn diff_detail_bbox_is_clipped_and_offset_under_region_grab() {
+        // 区域直抓:帧以 region 左上角为原点,bbox 必须换算回屏幕绝对坐标,
+        // 且只统计落在受检 rect 内的变化像素。
+        struct OffsetRegion {
+            n: usize,
+        }
+        impl Capture for OffsetRegion {
+            fn grab(&mut self) -> Result<Frame> {
+                Ok(Frame::bgra8(40, 30, vec![0u8; 40 * 30 * 4]))
+            }
+            fn grab_region(&mut self, r: Rect) -> Result<Option<Frame>> {
+                self.n += 1;
+                let mut px = vec![0u8; r.width * r.height * 4];
+                if self.n == 2 {
+                    // 帧内 (3,4) 起 2x2 的块 → 屏幕 (1003, 404)
+                    for y in 4..6 {
+                        for x in 3..5 {
+                            let i = (y * r.width + x) * 4;
+                            px[i] = 9;
+                            px[i + 3] = 255;
+                        }
+                    }
+                }
+                Ok(Some(Frame::bgra8(r.width, r.height, px)))
+            }
+        }
+        let mut f = Finder::new(
+            Box::new(OffsetRegion { n: 0 }),
+            Box::new(RgbMatcher::new(0)),
+        );
+        let reg = Rect::new(1000, 400, 40, 30);
+        f.set_region(Some(reg));
+        let _ = f.diff_since_last_detail(reg).unwrap();
+        let d = f.diff_since_last_detail(reg).unwrap();
+        assert_eq!(d.changed_pixels, 4);
+        assert_eq!(d.bbox, Some(Rect::new(1003, 404, 2, 2)));
     }
 
     /// 支持 `grab_region`、按请求尺寸给帧的 mock(真实后端切换区域时帧尺寸会变)。
