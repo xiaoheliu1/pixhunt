@@ -47,7 +47,10 @@ impl RegionCap {
             // 能换入才删旧位图(此刻它已不属于任何 DC)。
             let _ = DeleteObject(self.hbmp);
             self.hbmp = hbmp;
-            self.old = prev;
+            // `old` 必须始终是 DC 创建时的原始默认位图,只用于 Drop 时恢复 DC。
+            // 不能更新成 prev:prev 是被换出的旧位图,上面刚 DeleteObject 掉,
+            // 存到这里会让 Drop 把一个已删除的句柄选回 DC(资源误用)。
+            let _ = prev;
             self.bmi = make_bmi(bw, bh);
             self.w = w;
             self.h = h;
@@ -271,10 +274,12 @@ impl FastCap {
     /// 只抓 `rect`(屏幕绝对坐标)这一块,返回 `(w, h, pixels)`。区域越界或为空时
     /// 返回 `Ok(None)`,由上层回退"全屏抓取再裁剪"。
     ///
-    /// 坐标口径:本后端绑主显示器(`CreateDCW("DISPLAY")`),其 DC 原点
-    /// 就是主屏左上角。单屏时它就是屏幕绝对原点;多屏且主屏不在虚拟桌面 (0,0) 时,
-    /// 这里的"屏幕绝对坐标"需由调用方按主屏偏移换算 —— 与 xcap 区域直抓只在原点为
-    /// (0,0) 时生效是同一类约束,越界一律回退,不会给出错位画面。
+    /// 坐标口径:本后端绑主显示器(`CreateDCW("DISPLAY")`),其 DC 原点就是主屏左上角。
+    /// Windows 坐标系里主屏左上角恒为 (0,0)(虚拟桌面原点可以是负数,但那不影响主屏
+    /// DC 的 (0,0)),所以单屏 / 主屏区域的 rect 可直接当 DC 源坐标用。多屏时本后端
+    /// 只覆盖主屏:落在副屏的 rect(负坐标无法用 usize 表示,或越过主屏宽高)会被下面的
+    /// 越界检查挡下并返回 `None`,由上层回退全屏 + 裁剪(结果仍正确,只是不省那次拷贝)。
+    /// 因此绝不会拿主屏的像素冒充副屏区域给出错位画面。
     fn grab_region_pixels(&mut self, rect: Rect) -> Result<Option<(usize, usize, Vec<u8>)>> {
         let (x, y) = (rect.x, rect.y);
         let (rw, rh) = (rect.width, rect.height);
