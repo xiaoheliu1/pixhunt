@@ -167,6 +167,10 @@ let m = finder.find_on_screen(&tpl)?; // 相对该窗口客户区的坐标
 - **GDI 区域直抓**:`GdiCapture` 也实现了 `grab_region`(此前只有 xcap),主屏原点 (0,0)
   时只搬 w×h,小区域找图省一次整屏拷贝。
 - **`capture-windows` 元 feature**:一行开启 GDI + DXGI + Window 三个 Windows 后端。
+- **`diff_since_last_detail(rect)`**:`diff_since_last` 的详细版,同一趟扫描额外返回变化
+  区域的包围盒 `DiffResult.bbox`(屏幕绝对坐标;没变是 `None`)。把 bbox 传给
+  `set_region` 即可只搜变化部分。注意它是包围盒不是掩码——相距很远的变化会共用一个
+  大矩形。
 
 ```rust
 use pixhunt::{Template, CorrMatcher, Matcher, Frame};

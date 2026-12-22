@@ -491,6 +491,7 @@ sudo apt-get install -y --no-install-recommends \
 | 找到后直接拿中心坐标(免手动加半尺寸) | `finder.find_center_on_screen(&tpl)?` | `Result<Option<Match>>` |
 | 把任一命中换算成中心坐标 | `m.center(&tpl)` | `(i32, i32)` |
 | 判断"这块区域变了没" | `finder.diff_since_last(rect)?` | `Result<u32>` |
+| 变了 + 变化区域在哪 | `finder.diff_since_last_detail(rect)?` | `Result<DiffResult>` |
 | 改限定区域 | `finder.set_region(Some(Rect::new(..)))` / `set_region(None)` | `()` |
 | 读区域 | `finder.region()` | `Option<Rect>` |
 | 单独截一帧 | `capture.grab()?` / `capture.grab_into(&mut dst)?` | `Result<Frame>` / `Result<bool>` |
@@ -801,6 +802,34 @@ if changed == 0 {
     println!("有 {} 个像素变了", changed);
 }
 ```
+
+#### 8.1.12b `diff_since_last_detail(&mut self, rect: Rect) -> Result<DiffResult>`
+
+详细版:**同一趟扫描**里除了像素数,还给出变化区域的包围盒,用于"哪里变了 / 只处理变化部分"。
+
+`DiffResult` 两个字段:
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `changed_pixels` | `u32` | 与 `diff_since_last` 的返回值完全一样。 |
+| `bbox` | `Option<Rect>` | 变化像素的最小包围盒,**屏幕绝对坐标**;完全没变是 `None`;无基线 / 布局变化时为整个受检区域。 |
+
+典型用法——只在变化的区域里找图标,省掉对静止画面的重复搜索:
+
+```rust
+use pixhunt::DiffResult;
+let d: DiffResult = finder.diff_since_last_detail(Rect::new(0, 0, 1920, 1080))?;
+if let Some(bbox) = d.bbox {
+    finder.set_region(Some(bbox));       // 下一次 find_* 只搜这块
+    let m = finder.find_on_screen(&tpl)?;
+    finder.set_region(None);             // 用完记得恢复
+}
+```
+
+注意两点:
+
+- **`bbox` 是包围盒,不是掩码**。两处相距很远的变化会共用同一个大矩形,中间没变的像素也在里面——它缩小搜索范围,但不保证框内每个点都变了。
+- 它和 `diff_since_last` **共用同一份基线**,交替调用也安全(哪个在前都会更新基线),不会各抓一次帧。代价只是每像素多 4 个 min/max 比较,常数开销。
 
 ### 8.2 装配:`FinderBuilder`、`CaptureKind`、`MatchKind`
 
